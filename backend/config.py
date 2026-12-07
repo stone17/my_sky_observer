@@ -183,6 +183,7 @@ _NON_PROFILE_KEYS = (
     "client_settings",
     "location",
     "nina_host",
+    "user_images_folder",
     "active_profile",
     "profiles",
     "image_server",

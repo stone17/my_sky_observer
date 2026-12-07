@@ -5,6 +5,8 @@ import ObjectList from './components/ObjectList.vue';
 import Framing from './components/Framing.vue';
 import AltitudeGraph from './components/AltitudeGraph.vue';
 import EphemerisModal from './components/EphemerisModal.vue';
+import UserImagesModal from './components/UserImagesModal.vue';
+import ToastContainer from './components/ToastContainer.vue';
 import { computeDefaultImageFov, computeSensorFov, normalizeImageFov } from './utils/fov.js';
 import {
     getAstroNightDefaults,
@@ -27,6 +29,7 @@ import {
     ephemeridesVersion,
     ensureEphemeridesLoaded
 } from './utils/skyViewOptions.js';
+import { ensureUserImagesLoaded } from './utils/userSkyImages.js';
 import {
     buildSolarSystemTargets,
     solarConstellationVersion
@@ -2195,6 +2198,7 @@ onMounted(async () => {
     }
     isInitializing = true;
     ensureEphemeridesLoaded();
+    ensureUserImagesLoaded();
     await fetchSettings();
     if (observerLocation.value) {
         const eph = computeNightEphemerisForEvening(observingEvening.value, observerLocation.value);
@@ -2235,6 +2239,7 @@ watch(clientSettings, () => {
                 :client-settings="clientSettings"
                 :night-times="nightTimes"
                 :solar-objects="solarObjects"
+                :objects="objects"
                 :available-types="availableTypes"
                 :type-counts="typeCounts"
                 :stream-status="streamStatus"
@@ -2382,6 +2387,15 @@ watch(clientSettings, () => {
             :settings="settings"
             :effective-time-ms="effectiveObsTimeMs"
         />
+
+        <!-- User Sky Photos Folder & WCS Alignment Manager -->
+        <UserImagesModal
+            :settings="settings"
+            :objects="objects"
+        />
+
+        <!-- Persistent Dismissible Toast Notifications -->
+        <ToastContainer />
     </div>
 </template>
 

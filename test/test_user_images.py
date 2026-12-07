@@ -1,0 +1,416 @@
+import io
+import math
+import os
+import sys
+
+import numpy as np
+import pytest
+from astropy.io import fits
+from fastapi.testclient import TestClient
+from PIL import Image
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+import backend.config as cfg
+import backend.main as main_mod
+from backend.image_service import get_cache_status_info, purge_image_cache
+from backend.user_images_service import (
+    DEG2RAD,
+    SidecarWcsExtractor,
+    UserImageManager,
+    XmpAvmExtractor,
+    compute_linear_wcs_footprint,
+)
+
+
+def test_linear_wcs_footprint_orientation_parity_and_offcenter_crpix():
+    # 1. Standard North-Up, East-Left rectangular image (1000x600 at 3.6"/px = 0.001 deg/px -> 1.0 x 0.6 deg)
+    fp0 = compute_linear_wcs_footprint(
+        crval_ra_deg=83.822,
+        crval_dec_deg=-5.391,
+        crpix1=500.5,
+        crpix2=300.5,
+        cd_matrix=((-0.001, 0.0), (0.0, 0.001)),
+        width_px=1000,
+        height_px=600,
+        y_origin_bottom=True,
+    )
+    assert fp0 is not None
+    assert abs(fp0["ra"] - 83.822) < 1e-4
+    assert abs(fp0["dec"] - (-5.391)) < 1e-4
+    assert abs(fp0["fov_w"] - 1.0) < 1e-3
+    assert abs(fp0["fov_h"] - 0.6) < 1e-3
+    assert abs(fp0["rotation_deg"] - 0.0) < 1e-2 or abs(fp0["rotation_deg"] - 360.0) < 1e-2
+    assert fp0["flip_x"] is False
+
+    # 2. Rotated PA = +35 deg East of North (AVM rotation = +35 -> CROTA2 = -35)
+    pa_deg = 35.0
+    crota_rad = -pa_deg * DEG2RAD
+    s = 0.002
+    cd_rot = (
+        (-s * math.cos(crota_rad), -s * math.sin(crota_rad)),
+        (-s * math.sin(crota_rad), s * math.cos(crota_rad)),
+    )
+    fp_rot = compute_linear_wcs_footprint(
+        crval_ra_deg=10.6847,
+        crval_dec_deg=41.2687,
+        crpix1=400.5,
+        crpix2=250.5,
+        cd_matrix=cd_rot,
+        width_px=800,
+        height_px=500,
+        y_origin_bottom=True,
+    )
+    assert fp_rot is not None
+    assert abs(fp_rot["rotation_deg"] - 35.0) < 0.05
+    assert fp_rot["flip_x"] is False
+    assert abs(fp_rot["fov_w"] - 1.6) < 0.01
+    assert abs(fp_rot["fov_h"] - 1.0) < 0.01
+
+    # 3. Horizontally mirrored image (East is Right -> positive CD1_1 with positive CD2_2)
+    fp_flip = compute_linear_wcs_footprint(
+        crval_ra_deg=180.0,
+        crval_dec_deg=20.0,
+        crpix1=250.5,
+        crpix2=250.5,
+        cd_matrix=((0.001, 0.0), (0.0, 0.001)),
+        width_px=500,
+        height_px=500,
+        y_origin_bottom=True,
+    )
+    assert fp_flip is not None
+    assert fp_flip["flip_x"] is True
+
+    # 4. Off-center CRPIX (CRVAL at pixel 1,1 on a 1001x1001 image at equator, 0.002 deg/px)
+    # Center pixel is (501, 501) -> +500 px right (-1.0 deg RA) and +500 px up (+1.0 deg Dec)
+    fp_off = compute_linear_wcs_footprint(
+        crval_ra_deg=100.0,
+        crval_dec_deg=0.0,
+        crpix1=1.0,
+        crpix2=1.0,
+        cd_matrix=((-0.002, 0.0), (0.0, 0.002)),
+        width_px=1001,
+        height_px=1001,
+        y_origin_bottom=True,
+    )
+    assert fp_off is not None
+    assert abs(fp_off["ra"] - 99.0) < 0.02
+    assert abs(fp_off["dec"] - 1.0) < 0.02
+
+
+def test_xmp_avm_extraction_with_reference_dimension_rescaling():
+    # Simulated PixInsight / AstroBin XMP packet solved at 4000x3000, exported as 1000x750 JPEG
+    xmp_packet = """<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+    <x:xmpmeta xmlns:x="adobe:ns:meta/">
+      <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+               xmlns:avm="http://www.communicatingastronomy.org/avm/1.0/">
+        <rdf:Description avm:Spatial.CoordsystemProjection="TAN"
+                         avm:Spatial.Rotation="22.5">
+          <avm:Spatial.ReferenceValue>
+            <rdf:Seq><rdf:li>314.75</rdf:li><rdf:li>44.33</rdf:li></rdf:Seq>
+          </avm:Spatial.ReferenceValue>
+          <avm:Spatial.ReferencePixel>
+            <rdf:Seq><rdf:li>2000.5</rdf:li><rdf:li>1500.5</rdf:li></rdf:Seq>
+          </avm:Spatial.ReferencePixel>
+          <avm:Spatial.Scale>
+            <rdf:Seq><rdf:li>-0.0005</rdf:li><rdf:li>0.0005</rdf:li></rdf:Seq>
+          </avm:Spatial.Scale>
+          <avm:Spatial.ReferenceDimension>
+            <rdf:Seq><rdf:li>4000</rdf:li><rdf:li>3000</rdf:li></rdf:Seq>
+          </avm:Spatial.ReferenceDimension>
+        </rdf:Description>
+      </rdf:RDF>
+    </x:xmpmeta>"""
+
+    fp = XmpAvmExtractor.parse_xmp_xml(xmp_packet, width_px=1000, height_px=750)
+    assert fp is not None
+    assert fp["meta_source"] == "avm_xmp"
+    assert fp["is_plate_solved"] is True
+    assert abs(fp["ra"] - 314.75) < 1e-3
+    assert abs(fp["dec"] - 44.33) < 1e-3
+    # Full field is 4000 * 0.0005 = 2.0 deg by 3000 * 0.0005 = 1.5 deg even after 4x resize
+    assert abs(fp["fov_w"] - 2.0) < 0.01
+    assert abs(fp["fov_h"] - 1.5) < 0.01
+    assert abs(fp["rotation_deg"] - 22.5) < 0.05
+    assert fp["flip_x"] is False
+
+
+def test_astap_ini_and_wcs_sidecar_parsers():
+    ini_content = """PLTSOLVD=T
+CRPIX1=600.5
+CRPIX2=400.5
+CRVAL1=202.4696
+CRVAL2=47.1952
+CD1_1=-0.001
+CD1_2=0.0
+CD2_1=0.0
+CD2_2=0.001
+DIMENSIONS=1200 x 800
+"""
+    fp_ini = SidecarWcsExtractor.parse_astap_ini_text(ini_content, width_px=1200, height_px=800)
+    assert fp_ini is not None
+    assert fp_ini["meta_source"] == "astap_ini"
+    assert abs(fp_ini["ra"] - 202.4696) < 1e-3
+    assert abs(fp_ini["dec"] - 47.1952) < 1e-3
+    assert abs(fp_ini["fov_w"] - 1.2) < 0.01
+    assert abs(fp_ini["fov_h"] - 0.8) < 0.01
+
+    hdr = fits.Header()
+    hdr["CTYPE1"] = "RA---TAN"
+    hdr["CTYPE2"] = "DEC--TAN"
+    hdr["CRVAL1"] = 56.75
+    hdr["CRVAL2"] = 24.12
+    hdr["CRPIX1"] = 128.5
+    hdr["CRPIX2"] = 128.5
+    hdr["CD1_1"] = -0.005
+    hdr["CD1_2"] = 0.0
+    hdr["CD2_1"] = 0.0
+    hdr["CD2_2"] = 0.005
+    fp_wcs = SidecarWcsExtractor.parse_wcs_bytes(
+        hdr.tostring(sep="\n").encode("ascii"), width_px=256, height_px=256
+    )
+    assert fp_wcs is not None
+    assert fp_wcs["meta_source"] == "sidecar_wcs"
+    assert abs(fp_wcs["fov_w"] - 1.28) < 0.01
+
+
+def test_fits_sip_ignored_preview_isolation_and_folder_scan(tmp_path):
+    photo_dir = tmp_path / "my_astro_photos"
+    photo_dir.mkdir()
+    cache_dir = tmp_path / "image_cache"
+    cache_dir.mkdir()
+    overrides_file = tmp_path / "user_sky_images.json"
+
+    # 1. Planar 3-channel linear float32 FITS with TAN-SIP distortion keywords (must ignore SIP)
+    rng = np.random.default_rng(42)
+    linear_rgb = (rng.uniform(0.0005, 0.0015, size=(3, 120, 180))).astype(np.float32)
+    linear_rgb[:, 55:65, 85:95] = 0.85  # bright nebula core
+    fhdr = fits.Header()
+    fhdr["OBJECT"] = "NGC 7000"
+    fhdr["CTYPE1"] = "RA---TAN-SIP"
+    fhdr["CTYPE2"] = "DEC--TAN-SIP"
+    fhdr["CRVAL1"] = 314.68
+    fhdr["CRVAL2"] = 44.32
+    fhdr["CRPIX1"] = 90.5
+    fhdr["CRPIX2"] = 60.5
+    fhdr["CD1_1"] = -0.01
+    fhdr["CD1_2"] = 0.0
+    fhdr["CD2_1"] = 0.0
+    fhdr["CD2_2"] = 0.01
+    fhdr["A_ORDER"] = 2
+    fhdr["A_2_0"] = 9.99  # huge synthetic SIP term to verify distortion is strictly ignored
+    fhdr["B_ORDER"] = 2
+    fhdr["B_0_2"] = -9.99
+    fits.PrimaryHDU(data=linear_rgb, header=fhdr).writeto(photo_dir / "ngc7000_master.fits")
+
+    # 2. Unsolved FITS capture header fallback (OBJCTRA + OBJCTDEC + FOCALLEN + XPIXSZ)
+    cap_hdr = fits.Header()
+    cap_hdr["OBJECT"] = "M 42"
+    cap_hdr["OBJCTRA"] = "05 35 17.3"
+    cap_hdr["OBJCTDEC"] = "-05 23 28"
+    cap_hdr["FOCALLEN"] = 500.0
+    cap_hdr["XPIXSZ"] = 3.76
+    cap_hdr["YPIXSZ"] = 3.76
+    cap_hdr["POSANG"] = 18.0
+    cap_data = np.full((100, 150), 1200, dtype=np.uint16)
+    fits.PrimaryHDU(data=cap_data, header=cap_hdr).writeto(photo_dir / "m42_sub.fit")
+
+    # 3. JPEG with embedded XMP AVM metadata
+    xmp_bytes = b"""<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+    <x:xmpmeta xmlns:x="adobe:ns:meta/">
+      <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+               xmlns:avm="http://www.communicatingastronomy.org/avm/1.0/">
+        <rdf:Description>
+          <avm:Spatial.ReferenceValue><rdf:Seq><rdf:li>10.6847</rdf:li><rdf:li>41.2687</rdf:li></rdf:Seq></avm:Spatial.ReferenceValue>
+          <avm:Spatial.Scale><rdf:Seq><rdf:li>-0.01</rdf:li><rdf:li>0.01</rdf:li></rdf:Seq></avm:Spatial.Scale>
+          <avm:Spatial.Rotation>15.0</avm:Spatial.Rotation>
+        </rdf:Description>
+      </rdf:RDF>
+    </x:xmpmeta><?xpacket end="w"?>"""
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 120), color=(30, 50, 90)).save(buf, format="JPEG", quality=85)
+    raw_jpg = buf.getvalue()
+    # Inject XMP APP1-compatible payload before EOI so binary XMP scanner finds it cleanly
+    jpg_with_xmp = raw_jpg[:-2] + xmp_bytes + raw_jpg[-2:]
+    (photo_dir / "andromeda_xmp.jpg").write_bytes(jpg_with_xmp)
+
+    # 4. 16-bit grayscale TIFF with companion ASTAP .ini sidecar
+    arr16 = np.linspace(1000, 45000, 80 * 100, dtype=np.uint16).reshape(80, 100)
+    Image.fromarray(arr16).save(photo_dir / "m51_stack.tif")
+    (photo_dir / "m51_stack.ini").write_text(
+        "PLTSOLVD=T\nCRPIX1=50.5\nCRPIX2=40.5\nCRVAL1=202.47\nCRVAL2=47.19\n"
+        "CDELT1=-0.008\nCDELT2=0.008\nCROTA2=0.0\nDIMENSIONS=100 x 80\n",
+        encoding="utf-8",
+    )
+
+    # 5. Plain untagged JPEG named after catalog object -> filename match fallback
+    Image.new("RGB", (160, 100), color=(15, 20, 35)).save(photo_dir / "M45_pleiades.jpg")
+
+    # 6. Completely untagged JPEG with non-catalog name -> unmapped (mapped=False)
+    Image.new("RGB", (120, 90), color=(10, 12, 18)).save(photo_dir / "backyard_test.jpg")
+
+    mgr = UserImageManager(cache_dir=str(cache_dir), overrides_file=str(overrides_file))
+    settings = {
+        "telescope": {"focal_length": 400.0},
+        "camera": {"sensor_width": 23.5, "sensor_height": 15.6},
+    }
+    res = mgr.scan_folder(str(photo_dir), settings=settings)
+    assert res["errors"] == []
+    by_name = {it["filename"]: it for it in res["images"]}
+    assert len(by_name) == 6
+
+    # Check FITS WCS item (SIP ignored -> exact 1.80 x 1.20 deg)
+    f_item = by_name["ngc7000_master.fits"]
+    assert f_item["mapped"] is True
+    assert f_item["meta_source"] == "fits_wcs"
+    assert abs(f_item["fov_w"] - 1.80) < 0.01
+    assert abs(f_item["fov_h"] - 1.20) < 0.01
+    preview_file = mgr.resolve_served_image_path(f_item["id"], str(photo_dir))
+    assert preview_file is not None and preview_file.endswith(".webp") and os.path.isfile(preview_file)
+
+    # Check unsolved FITS capture header item
+    sub_item = by_name["m42_sub.fit"]
+    assert sub_item["mapped"] is True
+    assert sub_item["meta_source"] == "fits_header"
+    assert abs(sub_item["rotation_deg"] - 18.0) < 0.1
+
+    # Check XMP JPEG item
+    xmp_item = by_name["andromeda_xmp.jpg"]
+    assert xmp_item["mapped"] is True
+    assert xmp_item["meta_source"] == "avm_xmp"
+    assert abs(xmp_item["fov_w"] - 2.0) < 0.01
+    assert abs(xmp_item["rotation_deg"] - 15.0) < 0.1
+
+    # Check 16-bit TIFF + ASTAP .ini item
+    tif_item = by_name["m51_stack.tif"]
+    assert tif_item["mapped"] is True
+    assert tif_item["meta_source"] == "astap_ini"
+    tif_preview = mgr.resolve_served_image_path(tif_item["id"], str(photo_dir))
+    assert tif_preview is not None and tif_preview.endswith(".webp")
+
+    # Check filename catalog match item
+    fn_item = by_name["M45_pleiades.jpg"]
+    assert fn_item["mapped"] is True
+    assert fn_item["meta_source"] == "filename"
+    assert fn_item["needs_review"] is True
+
+    # Check unmapped item
+    un_item = by_name["backyard_test.jpg"]
+    assert un_item["mapped"] is False
+    assert un_item["meta_source"] == "unmapped"
+
+    # Verify _user_sky_previews is isolated from survey image cache counts and survey cache purge
+    assert get_cache_status_info(str(cache_dir))["count"] == 0
+    purge_image_cache(str(cache_dir), include_atlas=False)
+    assert os.path.isfile(preview_file)
+
+
+def test_user_images_api_endpoints_overrides_and_security(tmp_path, monkeypatch):
+    user_settings_file = tmp_path / "settings_user.yaml"
+    fav_file = tmp_path / "favorites.yaml"
+    cache_dir = tmp_path / "image_cache"
+    overrides_file = tmp_path / "overrides.json"
+    photo_dir = tmp_path / "photos"
+    outside_dir = tmp_path / "outside"
+    photo_dir.mkdir()
+    outside_dir.mkdir()
+
+    Image.new("RGB", (240, 160), color=(40, 60, 100)).save(photo_dir / "custom_field.png")
+    secret_file = outside_dir / "secret.png"
+    Image.new("RGB", (64, 64), color=(255, 0, 0)).save(secret_file)
+
+    from functools import partial
+
+    monkeypatch.setattr(
+        main_mod,
+        "load_settings",
+        partial(cfg.load_settings, user_file=str(user_settings_file), favorites_file=str(fav_file)),
+    )
+    monkeypatch.setattr(
+        main_mod,
+        "save_settings",
+        partial(cfg.save_settings, user_file=str(user_settings_file), favorites_file=str(fav_file)),
+    )
+    cfg.invalidate_settings_cache()
+
+    isolated_mgr = UserImageManager(cache_dir=str(cache_dir), overrides_file=str(overrides_file))
+    monkeypatch.setattr(main_mod, "user_image_manager", isolated_mgr)
+
+    client = TestClient(main_mod.app)
+
+    # 1. Invalid / missing folder returns 400
+    bad_res = client.post("/api/user-images/folder", json={"folder": str(tmp_path / "nonexistent")})
+    assert bad_res.status_code == 400
+
+    # 2. Configure valid folder -> persists in settings and scans custom_field.png
+    set_res = client.post("/api/user-images/folder", json={"folder": str(photo_dir)})
+    assert set_res.status_code == 200
+    payload = set_res.json()
+    assert payload["folder"] == str(photo_dir)
+    assert len(payload["images"]) == 1
+    img0 = payload["images"][0]
+    assert img0["mapped"] is False
+
+    # 3. Manual coordinate & FOV override maps the image onto the sky view
+    ov_res = client.post(
+        "/api/user-images/override",
+        json={
+            "override_key": img0["override_key"],
+            "patch": {
+                "label": "Cygnus Wall",
+                "ra": 314.8,
+                "dec": 43.9,
+                "fov_w": 2.4,
+                "fov_h": 1.6,
+                "rotation_deg": 90.0,
+                "flip_x": True,
+            },
+        },
+    )
+    assert ov_res.status_code == 200
+    mapped_img = ov_res.json()["images"][0]
+    assert mapped_img["mapped"] is True
+    assert mapped_img["meta_source"] == "manual"
+    assert mapped_img["label"] == "Cygnus Wall"
+    assert abs(mapped_img["fov_w"] - 2.4) < 1e-4
+    assert mapped_img["flip_x"] is True
+
+    # 4. Serve mapped image bytes safely & reject path traversal / unknown IDs
+    file_res = client.get(f"/api/user-images/file/{mapped_img['id']}")
+    assert file_res.status_code == 200
+    assert len(file_res.content) > 50
+
+    assert client.get("/api/user-images/file/00000000000000000000").status_code == 404
+    assert client.get("/api/user-images/file/../../outside/secret.png").status_code == 404
+
+    # 5. Browser-fallback FITS upload conversion endpoint
+    fhdr = fits.Header()
+    fhdr["CTYPE1"] = "RA---TAN"
+    fhdr["CTYPE2"] = "DEC--TAN"
+    fhdr["CRVAL1"] = 10.68
+    fhdr["CRVAL2"] = 41.27
+    fhdr["CRPIX1"] = 32.5
+    fhdr["CRPIX2"] = 32.5
+    fhdr["CD1_1"] = -0.02
+    fhdr["CD1_2"] = 0.0
+    fhdr["CD2_1"] = 0.0
+    fhdr["CD2_2"] = 0.02
+    fbuf = io.BytesIO()
+    fits.PrimaryHDU(data=np.ones((64, 64), dtype=np.uint16) * 5000, header=fhdr).writeto(fbuf)
+
+    up_res = client.post(
+        "/api/user-images/convert-upload",
+        files={"file": ("browser_m31.fits", fbuf.getvalue(), "application/fits")},
+    )
+    assert up_res.status_code == 200
+    up_item = up_res.json()
+    assert up_item["mapped"] is True
+    assert up_item["meta_source"] == "fits_wcs"
+    prev_res = client.get(up_item["url"])
+    assert prev_res.status_code == 200
+    assert prev_res.content[:4] == b"RIFF"  # WebP RIFF header
+
+    # 6. Clearing folder disables serving previous image IDs
+    clr_res = client.post("/api/user-images/folder", json={"folder": ""})
+    assert clr_res.status_code == 200
+    assert client.get(f"/api/user-images/file/{mapped_img['id']}").status_code == 404

@@ -37,6 +37,16 @@ import {
     ensureEphemeridesLoaded,
     interpolateEphemerisAtTime
 } from '../utils/skyViewOptions.js';
+import {
+    showUserImages,
+    userImagesOpacity,
+    userImagesBlendMode,
+    showUserImageBorders,
+    mappedUserSkyImages,
+    userImagesVersion,
+    ensureUserImagesLoaded,
+    openUserImagesModal
+} from '../utils/userSkyImages.js';
 import ObservingDateConsole from './ObservingDateConsole.vue';
 
 const props = defineProps({
@@ -2670,6 +2680,43 @@ const pushVisibleSector = (sec, img, ux, uy, vx, vy, cx, cy) => {
     visibleSectorCount++;
 };
 
+const visibleUserPhotosPool = [];
+let visibleUserPhotosCount = 0;
+const pushVisibleUserPhoto = (
+    item,
+    cx,
+    cy,
+    tlX,
+    tlY,
+    trX,
+    trY,
+    brX,
+    brY,
+    blX,
+    blY,
+    spanPx
+) => {
+    let slot = visibleUserPhotosPool[visibleUserPhotosCount];
+    if (!slot) {
+        slot = { item, cx, cy, tlX, tlY, trX, trY, brX, brY, blX, blY, spanPx };
+        visibleUserPhotosPool[visibleUserPhotosCount] = slot;
+    } else {
+        slot.item = item;
+        slot.cx = cx;
+        slot.cy = cy;
+        slot.tlX = tlX;
+        slot.tlY = tlY;
+        slot.trX = trX;
+        slot.trY = trY;
+        slot.brX = brX;
+        slot.brY = brY;
+        slot.blX = blX;
+        slot.blY = blY;
+        slot.spanPx = spanPx;
+    }
+    visibleUserPhotosCount++;
+};
+
 const normalizePhotoKeyName = (name) =>
     String(name || '')
         .trim()
@@ -3075,6 +3122,7 @@ const ensureImageLoaded = (url, allowQueue = true) => {
     img.onerror = () => {
         inflightImageLoads = Math.max(0, inflightImageLoads - 1);
         record.status = 'error';
+        scheduleDraw();
     };
     img.src = url;
     return null;
@@ -3478,6 +3526,122 @@ const drawSkyCanvas = () => {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
+    const renderUserPhotosLayer = () => {
+        visibleUserPhotosCount = 0;
+        const userImgs = mappedUserSkyImages.value;
+        if (!showUserImages.value || !Array.isArray(userImgs) || userImgs.length === 0) return;
+
+        const alpha = Math.max(0.05, Math.min(1.0, Number(userImagesOpacity.value) || 0.9));
+        const isScreenBlend = userImagesBlendMode.value === 'screen';
+        const keepBorders = showUserImageBorders.value;
+
+        for (let i = 0; i < userImgs.length; i++) {
+            const uImg = userImgs[i];
+            if (maxVisRad + uImg.radiusRad < Math.PI) {
+                const thresh = cosVis * uImg.cosR - sinVis * uImg.sinR;
+                if (cam.Cx * uImg.tx + cam.Cy * uImg.ty + cam.Cz * uImg.tz < thresh) continue;
+            }
+
+            const c0 = uImg.tx * cam.Cx + uImg.ty * cam.Cy + uImg.tz * cam.Cz;
+            const cL = uImg.lx * cam.Cx + uImg.ly * cam.Cy + uImg.lz * cam.Cz;
+            const cR = uImg.rx * cam.Cx + uImg.ry * cam.Cy + uImg.rz * cam.Cz;
+            const cT = uImg.topX * cam.Cx + uImg.topY * cam.Cy + uImg.topZ * cam.Cz;
+            const cB = uImg.botX * cam.Cx + uImg.botY * cam.Cy + uImg.botZ * cam.Cz;
+            if (c0 <= -0.65 || cL <= -0.65 || cR <= -0.65 || cT <= -0.65 || cB <= -0.65) {
+                continue;
+            }
+
+            const fk0 = (cam.f * 2.0) / (1.0 + c0);
+            const fkL = (cam.f * 2.0) / (1.0 + cL);
+            const fkR = (cam.f * 2.0) / (1.0 + cR);
+            const fkT = (cam.f * 2.0) / (1.0 + cT);
+            const fkB = (cam.f * 2.0) / (1.0 + cB);
+
+            const x0 = cam.halfW - fk0 * (uImg.tx * cam.Ex + uImg.ty * cam.Ey + uImg.tz * cam.Ez);
+            const y0 = cam.halfH - fk0 * (uImg.tx * cam.Nx + uImg.ty * cam.Ny + uImg.tz * cam.Nz);
+            const xL = cam.halfW - fkL * (uImg.lx * cam.Ex + uImg.ly * cam.Ey + uImg.lz * cam.Ez);
+            const yL = cam.halfH - fkL * (uImg.lx * cam.Nx + uImg.ly * cam.Ny + uImg.lz * cam.Nz);
+            const xR = cam.halfW - fkR * (uImg.rx * cam.Ex + uImg.ry * cam.Ey + uImg.rz * cam.Ez);
+            const yR = cam.halfH - fkR * (uImg.rx * cam.Nx + uImg.ry * cam.Ny + uImg.rz * cam.Nz);
+            const xT = cam.halfW - fkT * (uImg.topX * cam.Ex + uImg.topY * cam.Ey + uImg.topZ * cam.Ez);
+            const yT = cam.halfH - fkT * (uImg.topX * cam.Nx + uImg.topY * cam.Ny + uImg.topZ * cam.Nz);
+            const xB = cam.halfW - fkB * (uImg.botX * cam.Ex + uImg.botY * cam.Ey + uImg.botZ * cam.Ez);
+            const yB = cam.halfH - fkB * (uImg.botX * cam.Nx + uImg.botY * cam.Ny + uImg.botZ * cam.Nz);
+
+            const ux = xR - xL;
+            const uy = yR - yL;
+            const vx = xB - xT;
+            const vy = yB - yT;
+            const cx = x0 + 0.22 * (xL + xR + xT + xB - 4.0 * x0);
+            const cy = y0 + 0.22 * (yL + yR + yT + yB - 4.0 * y0);
+
+            const hux = 0.5 * ux;
+            const huy = 0.5 * uy;
+            const hvx = 0.5 * vx;
+            const hvy = 0.5 * vy;
+            const tlX = cx - hux - hvx;
+            const tlY = cy - huy - hvy;
+            const trX = cx + hux - hvx;
+            const trY = cy + huy - hvy;
+            const brX = cx + hux + hvx;
+            const brY = cy + huy + hvy;
+            const blX = cx - hux + hvx;
+            const blY = cy - huy + hvy;
+
+            const minX = Math.min(tlX, trX, brX, blX);
+            const maxX = Math.max(tlX, trX, brX, blX);
+            const minY = Math.min(tlY, trY, brY, blY);
+            const maxY = Math.max(tlY, trY, brY, blY);
+            if (maxX < -24 || minX > w + 24 || maxY < -24 || minY > h + 24) continue;
+
+            const spanPx = Math.max(Math.hypot(ux, uy), Math.hypot(vx, vy));
+            if (spanPx >= 2.0) {
+                const loadedImg = ensureImageLoaded(uImg.url, true);
+                if (loadedImg) {
+                    ctx.setTransform(dpr * ux, dpr * uy, dpr * vx, dpr * vy, dpr * cx, dpr * cy);
+                    if (isScreenBlend) {
+                        ctx.globalCompositeOperation = 'source-over';
+                        ctx.globalAlpha = alpha * 0.76;
+                        ctx.fillStyle = '#050912';
+                        ctx.fillRect(-0.5, -0.5, 1.0, 1.0);
+                        ctx.globalCompositeOperation = 'screen';
+                        ctx.globalAlpha = alpha;
+                        ctx.drawImage(loadedImg, -0.5, -0.5, 1.0, 1.0);
+                    } else {
+                        ctx.globalCompositeOperation = 'source-over';
+                        ctx.globalAlpha = alpha;
+                        ctx.drawImage(loadedImg, -0.5, -0.5, 1.0, 1.0);
+                    }
+                }
+            }
+
+            if (keepBorders || spanPx >= 12.0) {
+                pushVisibleUserPhoto(
+                    uImg,
+                    cx,
+                    cy,
+                    tlX,
+                    tlY,
+                    trX,
+                    trY,
+                    brX,
+                    brY,
+                    blX,
+                    blY,
+                    spanPx
+                );
+            }
+        }
+
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = 1.0;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+
+    if (skyAtlasSectorMode.value) {
+        renderUserPhotosLayer();
+    }
+
     // 3. Curved Celestial RA/Dec Grid (Precomputed 3D vectors, 0 trig calls)
     if (showGrid.value) {
         const grid = getGridGeometry(fov);
@@ -3758,6 +3922,10 @@ const drawSkyCanvas = () => {
         }
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    if (!skyAtlasSectorMode.value) {
+        renderUserPhotosLayer();
     }
 
     // Reserve label space for Active Target Pill Badge first
@@ -4137,6 +4305,115 @@ const drawSkyCanvas = () => {
                 }
             }
         }
+    }
+
+    // 7.5 User Photo Oriented Frame Borders, Badges & Click/Hover Targets
+    if (visibleUserPhotosCount > 0) {
+        const showBorders = showUserImageBorders.value;
+        const hoveredUserId =
+            hovered && hovered.kind === 'user_photo' && !isPanning.value ? hovered.name : '';
+
+        ctx.save();
+        ctx.font = '600 10.5px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+
+        for (let i = 0; i < visibleUserPhotosCount; i++) {
+            const slot = visibleUserPhotosPool[i];
+            const uImg = slot.item;
+            const photoTitle = uImg.label || uImg.filename;
+            const isHov = hoveredUserId === photoTitle;
+
+            if (showBorders || isHov) {
+                if (slot.spanPx < 9.0 && !isHov) {
+                    const r = 4.2;
+                    ctx.strokeStyle = 'rgba(45, 212, 191, 0.85)';
+                    ctx.lineWidth = 1.3;
+                    ctx.beginPath();
+                    ctx.moveTo(slot.cx, slot.cy - r);
+                    ctx.lineTo(slot.cx + r, slot.cy);
+                    ctx.lineTo(slot.cx, slot.cy + r);
+                    ctx.lineTo(slot.cx - r, slot.cy);
+                    ctx.closePath();
+                    ctx.stroke();
+                } else {
+                    ctx.strokeStyle = isHov
+                        ? 'rgba(94, 234, 212, 0.96)'
+                        : 'rgba(45, 212, 191, 0.58)';
+                    ctx.lineWidth = isHov ? 1.85 : 1.25;
+                    ctx.beginPath();
+                    ctx.moveTo(slot.tlX, slot.tlY);
+                    ctx.lineTo(slot.trX, slot.trY);
+                    ctx.lineTo(slot.brX, slot.brY);
+                    ctx.lineTo(slot.blX, slot.blY);
+                    ctx.closePath();
+                    ctx.stroke();
+                }
+            }
+
+            let bx1 = 0;
+            let by1 = 0;
+            let bx2 = 0;
+            let by2 = 0;
+
+            if ((showBorders && slot.spanPx >= 36.0) || isHov) {
+                const tag = isHov
+                    ? `📷 ${photoTitle} (${uImg.fov_w.toFixed(2)}°×${uImg.fov_h.toFixed(2)}°)`
+                    : `📷 ${photoTitle}`;
+                const tw = getMeasuredTextWidth(ctx, 'uphoto', tag);
+                const pillW = tw + 10;
+                const pillH = 16;
+                const topMidX = 0.5 * (slot.tlX + slot.trX);
+                const topMidY = Math.min(slot.tlY, slot.trY, slot.brY, slot.blY);
+                const lx1 = Math.max(8, Math.min(w - pillW - 8, topMidX - pillW * 0.5));
+                const ly1 = Math.max(8, Math.min(h - pillH - 8, topMidY - pillH - 4));
+                const lx2 = lx1 + pillW;
+                const ly2 = ly1 + pillH;
+
+                if (isHov || !overlapsPlaced(lx1, ly1, lx2, ly2, 2)) {
+                    pushPlacedBox(lx1, ly1, lx2, ly2);
+                    bx1 = lx1;
+                    by1 = ly1;
+                    bx2 = lx2;
+                    by2 = ly2;
+
+                    ctx.fillStyle = 'rgba(7, 20, 28, 0.9)';
+                    ctx.strokeStyle = isHov
+                        ? 'rgba(94, 234, 212, 0.95)'
+                        : 'rgba(45, 212, 191, 0.62)';
+                    ctx.lineWidth = isHov ? 1.35 : 1.0;
+                    ctx.beginPath();
+                    if (ctx.roundRect) ctx.roundRect(lx1, ly1, pillW, pillH, 4);
+                    else ctx.rect(lx1, ly1, pillW, pillH);
+                    ctx.fill();
+                    ctx.stroke();
+
+                    ctx.fillStyle = isHov ? '#ccfbf1' : '#99f6e4';
+                    ctx.fillText(tag, lx1 + 5, ly1 + pillH * 0.5 + 0.5);
+                }
+            }
+
+            if (buildHitItems && (showBorders || bx2 > bx1)) {
+                pushInteractiveItem(
+                    'user_photo',
+                    photoTitle,
+                    `${uImg.fov_w.toFixed(2)}° × ${uImg.fov_h.toFixed(2)}°`,
+                    Math.max(uImg.fov_w, uImg.fov_h),
+                    uImg.ra,
+                    uImg.dec,
+                    slot.cx,
+                    slot.cy,
+                    Math.max(Math.min(slot.spanPx * 0.35, 18), 8),
+                    null,
+                    true,
+                    bx1,
+                    by1,
+                    bx2,
+                    by2
+                );
+            }
+        }
+        ctx.restore();
     }
 
     // 8. Constellation Names (ORION, MONOCEROS, LEPUS — saturated cobalt with dark halo)
@@ -5320,6 +5597,10 @@ watch(skyAtlasVersion, () => {
     scheduleDraw();
 });
 
+watch(userImagesVersion, () => {
+    scheduleDraw();
+});
+
 onMounted(async () => {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -5328,6 +5609,7 @@ onMounted(async () => {
     window.addEventListener('scroll', refreshCanvasRect, { capture: true, passive: true });
 
     ensureEphemeridesLoaded();
+    ensureUserImagesLoaded();
     consumePendingSkyMapCenter(true);
 
     if (props.liveNowMs === undefined) {
@@ -5603,6 +5885,15 @@ onUnmounted(() => {
                 title="Download & manage custom comet/asteroid ephemeris trajectories (JPL Horizons)"
             >
                 <span>☄ Ephemeris<template v-if="savedEphemerides.length > 0"> ({{ savedEphemerides.length }})</template></span>
+            </button>
+            <button
+                type="button"
+                class="sky-layer-chip user-photos-chip"
+                :class="{ active: showUserImages && mappedUserSkyImages.length > 0 }"
+                @click="openUserImagesModal()"
+                title="Select a folder & manage your own astrophotography images mapped onto the Sky View"
+            >
+                <span>📷 My Photos<template v-if="mappedUserSkyImages.length > 0"> ({{ mappedUserSkyImages.length }})</template></span>
             </button>
             <button
                 type="button"
@@ -6048,6 +6339,23 @@ onUnmounted(() => {
     background: rgba(10, 44, 30, 0.95);
     border-color: rgba(46, 213, 115, 0.62);
     color: #d1fae5;
+}
+
+.sky-layer-chip.user-photos-chip {
+    color: #99f6e4;
+    border-color: rgba(45, 212, 191, 0.32);
+}
+
+.sky-layer-chip.user-photos-chip:hover {
+    background: rgba(11, 38, 42, 0.94);
+    border-color: rgba(45, 212, 191, 0.58);
+    color: #f0fdfa;
+}
+
+.sky-layer-chip.user-photos-chip.active {
+    background: rgba(10, 44, 48, 0.95);
+    border-color: rgba(45, 212, 191, 0.65);
+    color: #ccfbf1;
 }
 
 .sky-layer-chip.options-panel-chip {

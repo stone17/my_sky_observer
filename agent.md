@@ -7,7 +7,7 @@
 - Panels should have hover and shadow effect
 - use a left side expandable panel for switching between settings and main (or other required pages)
 - make sure the ui works on small screens (phones)
-- for small screens turn the side panel to a top panel
+- for small screens hide the side panel be default and add a top header with the app name/symbol with a 3-bar icon in the right that expands the side panel 
 - inform the user about errors in toast messages (they should not disappear by themselves but have a close x)
 
 ## Coding Style Python
@@ -25,6 +25,11 @@
 - Structure code in files based on their function. Do not create one long file.
 - Separate Javescript and HTML into different files
 - Reduce scope of varaibles as much as possible
+
+## Test and verification
+- every feature should have code coverage
+- make use of regression testing if possible
+
 
 
 

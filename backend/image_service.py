@@ -442,7 +442,7 @@ def get_cache_status_info(
     total_size = 0
     count = 0
     for r, dirs, files in os.walk(cache_dir):
-        dirs[:] = [d for d in dirs if d != "_sky_atlas"]
+        dirs[:] = [d for d in dirs if d not in ("_sky_atlas", "_user_sky_previews")]
         for f in files:
             if _is_cached_image_file(f):
                 total_size += os.path.getsize(os.path.join(r, f))
@@ -477,7 +477,7 @@ def purge_image_cache(cache_dir: str = CACHE_DIR, include_atlas: bool = False) -
             shutil.rmtree(cache_dir)
         else:
             for entry in os.listdir(cache_dir):
-                if entry == "_sky_atlas":
+                if entry in ("_sky_atlas", "_user_sky_previews"):
                     continue
                 try:
                     target = resolve_safe_cache_path(cache_dir, entry)
@@ -642,7 +642,7 @@ def list_cached_sky_images(
 
     entries_to_scan = [setup_filter] if setup_filter else sorted(os.listdir(cache_dir))
     for entry in entries_to_scan:
-        if not entry or entry == "_sky_atlas":
+        if not entry or entry in ("_sky_atlas", "_user_sky_previews"):
             continue
         try:
             setup_dir = resolve_safe_cache_path(cache_dir, entry)

@@ -37,6 +37,7 @@ min_altitude: 30.0
 sort_key: "time"
 image_padding: 1.15
 nina_host: ""
+user_images_folder: ""
 
 active_profile: null
 

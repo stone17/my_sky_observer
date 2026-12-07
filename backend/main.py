@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 from typing import Optional
@@ -5,7 +6,7 @@ from typing import Optional
 import astropy.units as u
 import httpx
 from astropy.coordinates import SkyCoord
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -46,6 +47,10 @@ from .image_service import (
 from .sky_atlas import (
     resolve_active_atlas_dir,
     resolve_safe_dir_file,
+)
+from .user_images_service import (
+    open_native_folder_dialog,
+    user_image_manager,
 )
 from .models import (
     Camera,
@@ -88,7 +93,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -658,6 +663,198 @@ async def get_cached_image(setup_hash: str, image_filename: str):
         return JSONResponse(content={"error": "File not found"}, status_code=404)
     return FileResponse(
         filepath, headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+    )
+
+
+# --- User Sky Images Endpoints ---
+@app.get("/api/user-images")
+async def get_user_sky_images(rescan: bool = False):
+    settings = load_settings()
+    folder = str(settings.get("user_images_folder") or "").strip()
+    if not folder:
+        return JSONResponse(content={"folder": "", "images": [], "errors": []})
+    try:
+        result = await asyncio.to_thread(
+            user_image_manager.scan_folder, folder, settings, bool(rescan)
+        )
+        return JSONResponse(content=result)
+    except ValueError as exc:
+        print(f"User sky images folder warning: {exc}")
+        return JSONResponse(
+            content={"folder": folder, "images": [], "errors": [str(exc)]}
+        )
+    except Exception as exc:
+        print(f"Unexpected error scanning user sky images: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/user-images/folder")
+async def set_user_sky_images_folder(request: Request):
+    data = await request.json()
+    folder = str((data or {}).get("folder") or "").strip()
+    settings = load_settings()
+
+    if not folder:
+        updated = merge_settings_update(settings, {"user_images_folder": ""})
+        save_settings(updated)
+        await asyncio.to_thread(user_image_manager.scan_folder, "", updated, True)
+        return JSONResponse(content={"folder": "", "images": [], "errors": []})
+
+    try:
+        scan_result = await asyncio.to_thread(
+            user_image_manager.scan_folder, folder, settings, True
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"Error setting user images folder: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    resolved_folder = scan_result["folder"]
+    updated = merge_settings_update(settings, {"user_images_folder": resolved_folder})
+    save_settings(updated)
+    return JSONResponse(content=scan_result)
+
+
+@app.post("/api/user-images/pick-folder")
+async def pick_user_sky_images_folder(request: Request):
+    body = {}
+    try:
+        raw = await request.body()
+        if raw:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+    except Exception:
+        body = {}
+
+    settings = load_settings()
+    current_folder = str(settings.get("user_images_folder") or "").strip()
+    auto_apply = body.get("auto_apply", True) is not False
+
+    dialog_res = await asyncio.to_thread(open_native_folder_dialog, current_folder)
+    if (
+        not dialog_res.get("supported")
+        or dialog_res.get("cancelled")
+        or not dialog_res.get("folder")
+    ):
+        return JSONResponse(content=dialog_res)
+
+    chosen_folder = dialog_res["folder"]
+    if not auto_apply:
+        return JSONResponse(content=dialog_res)
+
+    try:
+        scan_result = await asyncio.to_thread(
+            user_image_manager.scan_folder, chosen_folder, settings, True
+        )
+        updated = merge_settings_update(
+            settings, {"user_images_folder": scan_result["folder"]}
+        )
+        save_settings(updated)
+        return JSONResponse(content={**dialog_res, "scan": scan_result})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"Error scanning picked user folder: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/user-images/override")
+@app.patch("/api/user-images/override")
+async def save_user_sky_image_override(request: Request):
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid override payload")
+
+    override_key = str(data.get("override_key") or "").strip()
+    patch = data.get("patch")
+    if not override_key or not isinstance(patch, dict):
+        raise HTTPException(
+            status_code=400, detail="Both 'override_key' and 'patch' are required"
+        )
+
+    try:
+        saved = await asyncio.to_thread(
+            user_image_manager.save_override, override_key, patch
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    settings = load_settings()
+    folder = str(settings.get("user_images_folder") or "").strip()
+    scan_res = {"folder": folder, "images": [], "errors": []}
+    if folder:
+        try:
+            scan_res = await asyncio.to_thread(
+                user_image_manager.scan_folder, folder, settings, False
+            )
+        except Exception as exc:
+            print(f"Warning rescanning after override save: {exc}")
+
+    return JSONResponse(content={"status": "ok", "override": saved, **scan_res})
+
+
+@app.post("/api/user-images/convert-upload")
+async def convert_uploaded_user_sky_image(file: UploadFile = File(...)):
+    filename = os.path.basename(file.filename or "image.fits")
+    max_bytes = 260 * 1024 * 1024
+    raw_bytes = await file.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=413, detail="Uploaded image exceeds 260 MB size limit"
+        )
+    settings = load_settings()
+    try:
+        item = await asyncio.to_thread(
+            user_image_manager.convert_uploaded_astro_file,
+            filename,
+            raw_bytes,
+            settings,
+        )
+        return JSONResponse(content=item)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"Error converting uploaded astro image '{filename}': {exc}")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to process '{filename}': {exc}"
+        ) from exc
+
+
+@app.get("/api/user-images/file/{image_id}")
+async def serve_user_sky_image_file(image_id: str):
+    settings = load_settings()
+    folder = str(settings.get("user_images_folder") or "").strip()
+    if not folder:
+        raise HTTPException(status_code=404, detail="No user image folder configured")
+
+    filepath = user_image_manager.resolve_served_image_path(image_id, folder)
+    if filepath is None:
+        try:
+            await asyncio.to_thread(
+                user_image_manager.scan_folder, folder, settings, False
+            )
+            filepath = user_image_manager.resolve_served_image_path(image_id, folder)
+        except Exception as exc:
+            print(f"Error resolving user sky image {image_id}: {exc}")
+            filepath = None
+
+    if filepath is None:
+        raise HTTPException(status_code=404, detail="User sky image not found")
+
+    return FileResponse(
+        filepath, headers={"Cache-Control": "public, max-age=3600"}
+    )
+
+
+@app.get("/api/user-images/preview/{preview_id}")
+async def serve_uploaded_user_sky_preview(preview_id: str):
+    filepath = user_image_manager.resolve_upload_preview_path(preview_id)
+    if filepath is None:
+        raise HTTPException(status_code=404, detail="Preview not found")
+    return FileResponse(
+        filepath, headers={"Cache-Control": "public, max-age=3600"}
     )
 
 

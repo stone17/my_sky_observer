@@ -94,12 +94,14 @@ export const closeEphemerisModal = () => {
 };
 
 export const pendingSkyMapCenter = ref(null);
-export const locateInSkyView = (ra, dec, label = '') => {
+export const locateInSkyView = (ra, dec, label = '', fov = null) => {
     if (!Number.isFinite(Number(ra)) || !Number.isFinite(Number(dec))) return;
+    const parsedFov = Number(fov);
     pendingSkyMapCenter.value = {
         ra: wrapRaDeg(Number(ra)),
         dec: Math.max(-89.99, Math.min(89.99, Number(dec))),
         label,
+        fov: Number.isFinite(parsedFov) && parsedFov > 0 ? parsedFov : null,
         token: Date.now() + Math.random()
     };
 };
