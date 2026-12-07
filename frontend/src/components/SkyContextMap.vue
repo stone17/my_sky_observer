@@ -8,7 +8,8 @@ import {
     skyAtlasLod2Sectors,
     skyAtlasItems,
     ensureSkyAtlasLoaded,
-    ensureAtlasSheetImage
+    ensureAtlasSheetImage,
+    makeTangentBasis
 } from '../utils/skyAtlas.js';
 import {
     computeLstDeg,
@@ -45,7 +46,14 @@ import {
     mappedUserSkyImages,
     userImagesVersion,
     ensureUserImagesLoaded,
-    openUserImagesModal
+    openUserImagesModal,
+    aligningPhotoId,
+    aligningDraft,
+    aligningPreparedGeometry,
+    patchAligningDraft,
+    refreshAligningDraftGeometry,
+    commitInteractivePhotoAlignment,
+    cancelInteractivePhotoAlignment
 } from '../utils/userSkyImages.js';
 import ObservingDateConsole from './ObservingDateConsole.vue';
 
@@ -878,6 +886,110 @@ const lastFovHit = {
 };
 let fovDragOffset = { dx: 0, dy: 0 };
 let suppressUnmountSync = false;
+
+// Interactive User-Photo Visual Alignment Hit & Gesture State
+const alignHoverMode = ref(''); // '' | 'align_move' | 'align_scale' | 'align_rotate'
+const isDraggingAlign = ref(false);
+const lastAlignHit = {
+    valid: false,
+    cx: 0,
+    cy: 0,
+    ux: 1,
+    uy: 0,
+    vx: 0,
+    vy: 1,
+    tlX: 0,
+    tlY: 0,
+    trX: 0,
+    trY: 0,
+    brX: 0,
+    brY: 0,
+    blX: 0,
+    blY: 0,
+    topMidX: 0,
+    topMidY: 0,
+    rotX: 0,
+    rotY: 0
+};
+let alignDragStart = {
+    dx: 0,
+    dy: 0,
+    startDist: 50,
+    startFovW: 1.5,
+    startFovH: 1.0,
+    rotOffsetDeg: 0
+};
+
+const computeSkyPaFromScreenPoint = (px, py, centerRaDeg, centerDecDeg, cam) => {
+    const p = screenToUnitVec(px, py, cam);
+    const b = makeTangentBasis(centerRaDeg, centerDecDeg);
+    const pE = p.x * b.ex + p.y * b.ey + p.z * b.ez;
+    const pN = p.x * b.nx + p.y * b.ny + p.z * b.nz;
+    return Math.atan2(pE, pN) * RAD2DEG;
+};
+
+const hitTestAlignPhoto = (px, py) => {
+    if (!aligningDraft.value || !lastAlignHit.valid) return '';
+    if (Math.hypot(px - lastAlignHit.rotX, py - lastAlignHit.rotY) <= 13.5) {
+        return 'align_rotate';
+    }
+    const corners = [
+        [lastAlignHit.tlX, lastAlignHit.tlY],
+        [lastAlignHit.trX, lastAlignHit.trY],
+        [lastAlignHit.brX, lastAlignHit.brY],
+        [lastAlignHit.blX, lastAlignHit.blY]
+    ];
+    for (let i = 0; i < 4; i++) {
+        if (Math.hypot(px - corners[i][0], py - corners[i][1]) <= 12.5) {
+            return 'align_scale';
+        }
+    }
+    const det = lastAlignHit.ux * lastAlignHit.vy - lastAlignHit.uy * lastAlignHit.vx;
+    if (Math.abs(det) > 1e-4) {
+        const dx = px - lastAlignHit.cx;
+        const dy = py - lastAlignHit.cy;
+        const uLoc = (dx * lastAlignHit.vy - dy * lastAlignHit.vx) / det;
+        const vLoc = (lastAlignHit.ux * dy - lastAlignHit.uy * dx) / det;
+        if (Math.abs(uLoc) <= 0.52 && Math.abs(vLoc) <= 0.52) {
+            return 'align_move';
+        }
+    } else if (Math.hypot(px - lastAlignHit.cx, py - lastAlignHit.cy) <= 16.0) {
+        return 'align_move';
+    }
+    return '';
+};
+
+const nudgeAlignScale = (factor) => {
+    const d = aligningDraft.value;
+    if (!d) return;
+    patchAligningDraft({
+        fov_w: Number((d.fov_w * factor).toFixed(4)),
+        fov_h: Number((d.fov_h * factor).toFixed(4))
+    });
+};
+
+const nudgeAlignRotation = (deltaDeg) => {
+    const d = aligningDraft.value;
+    if (!d) return;
+    patchAligningDraft({
+        rotation_deg: Number((((d.rotation_deg + deltaDeg) % 360) + 360) % 360)
+    });
+};
+
+const toggleAlignFlipH = () => {
+    const d = aligningDraft.value;
+    if (!d) return;
+    patchAligningDraft({ flip_x: !d.flip_x });
+};
+
+const toggleAlignFlipV = () => {
+    const d = aligningDraft.value;
+    if (!d) return;
+    patchAligningDraft({
+        rotation_deg: Number(((d.rotation_deg + 180) % 360).toFixed(2)),
+        flip_x: !d.flip_x
+    });
+};
 
 const hasValidSensorFov = computed(() =>
     Boolean(props.object && Number(props.sensorFov?.w) > 0 && Number(props.sensorFov?.h) > 0)
@@ -3526,111 +3638,160 @@ const drawSkyCanvas = () => {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
-    const renderUserPhotosLayer = () => {
-        visibleUserPhotosCount = 0;
-        const userImgs = mappedUserSkyImages.value;
-        if (!showUserImages.value || !Array.isArray(userImgs) || userImgs.length === 0) return;
+    const projectSingleUserPhoto = (uImg, overrideAlpha = null, isAlignTarget = false) => {
+        if (!isAlignTarget && maxVisRad + uImg.radiusRad < Math.PI) {
+            const thresh = cosVis * uImg.cosR - sinVis * uImg.sinR;
+            if (cam.Cx * uImg.tx + cam.Cy * uImg.ty + cam.Cz * uImg.tz < thresh) return false;
+        }
 
-        const alpha = Math.max(0.05, Math.min(1.0, Number(userImagesOpacity.value) || 0.9));
+        const c0 = uImg.tx * cam.Cx + uImg.ty * cam.Cy + uImg.tz * cam.Cz;
+        const cL = uImg.lx * cam.Cx + uImg.ly * cam.Cy + uImg.lz * cam.Cz;
+        const cR = uImg.rx * cam.Cx + uImg.ry * cam.Cy + uImg.rz * cam.Cz;
+        const cT = uImg.topX * cam.Cx + uImg.topY * cam.Cy + uImg.topZ * cam.Cz;
+        const cB = uImg.botX * cam.Cx + uImg.botY * cam.Cy + uImg.botZ * cam.Cz;
+        if (c0 <= -0.65 || cL <= -0.65 || cR <= -0.65 || cT <= -0.65 || cB <= -0.65) {
+            return false;
+        }
+
+        const fk0 = (cam.f * 2.0) / (1.0 + c0);
+        const fkL = (cam.f * 2.0) / (1.0 + cL);
+        const fkR = (cam.f * 2.0) / (1.0 + cR);
+        const fkT = (cam.f * 2.0) / (1.0 + cT);
+        const fkB = (cam.f * 2.0) / (1.0 + cB);
+
+        const x0 = cam.halfW - fk0 * (uImg.tx * cam.Ex + uImg.ty * cam.Ey + uImg.tz * cam.Ez);
+        const y0 = cam.halfH - fk0 * (uImg.tx * cam.Nx + uImg.ty * cam.Ny + uImg.tz * cam.Nz);
+        const xL = cam.halfW - fkL * (uImg.lx * cam.Ex + uImg.ly * cam.Ey + uImg.lz * cam.Ez);
+        const yL = cam.halfH - fkL * (uImg.lx * cam.Nx + uImg.ly * cam.Ny + uImg.lz * cam.Nz);
+        const xR = cam.halfW - fkR * (uImg.rx * cam.Ex + uImg.ry * cam.Ey + uImg.rz * cam.Ez);
+        const yR = cam.halfH - fkR * (uImg.rx * cam.Nx + uImg.ry * cam.Ny + uImg.rz * cam.Nz);
+        const xT = cam.halfW - fkT * (uImg.topX * cam.Ex + uImg.topY * cam.Ey + uImg.topZ * cam.Ez);
+        const yT = cam.halfH - fkT * (uImg.topX * cam.Nx + uImg.topY * cam.Ny + uImg.topZ * cam.Nz);
+        const xB = cam.halfW - fkB * (uImg.botX * cam.Ex + uImg.botY * cam.Ey + uImg.botZ * cam.Ez);
+        const yB = cam.halfH - fkB * (uImg.botX * cam.Nx + uImg.botY * cam.Ny + uImg.botZ * cam.Nz);
+
+        const ux = xR - xL;
+        const uy = yR - yL;
+        const vx = xB - xT;
+        const vy = yB - yT;
+        const cx = x0 + 0.22 * (xL + xR + xT + xB - 4.0 * x0);
+        const cy = y0 + 0.22 * (yL + yR + yT + yB - 4.0 * y0);
+
+        const hux = 0.5 * ux;
+        const huy = 0.5 * uy;
+        const hvx = 0.5 * vx;
+        const hvy = 0.5 * vy;
+        const tlX = cx - hux - hvx;
+        const tlY = cy - huy - hvy;
+        const trX = cx + hux - hvx;
+        const trY = cy + huy - hvy;
+        const brX = cx + hux + hvx;
+        const brY = cy + huy + hvy;
+        const blX = cx - hux + hvx;
+        const blY = cy - huy + hvy;
+
+        const minX = Math.min(tlX, trX, brX, blX);
+        const maxX = Math.max(tlX, trX, brX, blX);
+        const minY = Math.min(tlY, trY, brY, blY);
+        const maxY = Math.max(tlY, trY, brY, blY);
+        if (!isAlignTarget && (maxX < -24 || minX > w + 24 || maxY < -24 || minY > h + 24)) {
+            return false;
+        }
+
+        const alpha =
+            overrideAlpha !== null
+                ? overrideAlpha
+                : Math.max(0.05, Math.min(1.0, Number(userImagesOpacity.value) || 0.9));
         const isScreenBlend = userImagesBlendMode.value === 'screen';
-        const keepBorders = showUserImageBorders.value;
+        const spanPx = Math.max(Math.hypot(ux, uy), Math.hypot(vx, vy));
 
-        for (let i = 0; i < userImgs.length; i++) {
-            const uImg = userImgs[i];
-            if (maxVisRad + uImg.radiusRad < Math.PI) {
-                const thresh = cosVis * uImg.cosR - sinVis * uImg.sinR;
-                if (cam.Cx * uImg.tx + cam.Cy * uImg.ty + cam.Cz * uImg.tz < thresh) continue;
-            }
-
-            const c0 = uImg.tx * cam.Cx + uImg.ty * cam.Cy + uImg.tz * cam.Cz;
-            const cL = uImg.lx * cam.Cx + uImg.ly * cam.Cy + uImg.lz * cam.Cz;
-            const cR = uImg.rx * cam.Cx + uImg.ry * cam.Cy + uImg.rz * cam.Cz;
-            const cT = uImg.topX * cam.Cx + uImg.topY * cam.Cy + uImg.topZ * cam.Cz;
-            const cB = uImg.botX * cam.Cx + uImg.botY * cam.Cy + uImg.botZ * cam.Cz;
-            if (c0 <= -0.65 || cL <= -0.65 || cR <= -0.65 || cT <= -0.65 || cB <= -0.65) {
-                continue;
-            }
-
-            const fk0 = (cam.f * 2.0) / (1.0 + c0);
-            const fkL = (cam.f * 2.0) / (1.0 + cL);
-            const fkR = (cam.f * 2.0) / (1.0 + cR);
-            const fkT = (cam.f * 2.0) / (1.0 + cT);
-            const fkB = (cam.f * 2.0) / (1.0 + cB);
-
-            const x0 = cam.halfW - fk0 * (uImg.tx * cam.Ex + uImg.ty * cam.Ey + uImg.tz * cam.Ez);
-            const y0 = cam.halfH - fk0 * (uImg.tx * cam.Nx + uImg.ty * cam.Ny + uImg.tz * cam.Nz);
-            const xL = cam.halfW - fkL * (uImg.lx * cam.Ex + uImg.ly * cam.Ey + uImg.lz * cam.Ez);
-            const yL = cam.halfH - fkL * (uImg.lx * cam.Nx + uImg.ly * cam.Ny + uImg.lz * cam.Nz);
-            const xR = cam.halfW - fkR * (uImg.rx * cam.Ex + uImg.ry * cam.Ey + uImg.rz * cam.Ez);
-            const yR = cam.halfH - fkR * (uImg.rx * cam.Nx + uImg.ry * cam.Ny + uImg.rz * cam.Nz);
-            const xT = cam.halfW - fkT * (uImg.topX * cam.Ex + uImg.topY * cam.Ey + uImg.topZ * cam.Ez);
-            const yT = cam.halfH - fkT * (uImg.topX * cam.Nx + uImg.topY * cam.Ny + uImg.topZ * cam.Nz);
-            const xB = cam.halfW - fkB * (uImg.botX * cam.Ex + uImg.botY * cam.Ey + uImg.botZ * cam.Ez);
-            const yB = cam.halfH - fkB * (uImg.botX * cam.Nx + uImg.botY * cam.Ny + uImg.botZ * cam.Nz);
-
-            const ux = xR - xL;
-            const uy = yR - yL;
-            const vx = xB - xT;
-            const vy = yB - yT;
-            const cx = x0 + 0.22 * (xL + xR + xT + xB - 4.0 * x0);
-            const cy = y0 + 0.22 * (yL + yR + yT + yB - 4.0 * y0);
-
-            const hux = 0.5 * ux;
-            const huy = 0.5 * uy;
-            const hvx = 0.5 * vx;
-            const hvy = 0.5 * vy;
-            const tlX = cx - hux - hvx;
-            const tlY = cy - huy - hvy;
-            const trX = cx + hux - hvx;
-            const trY = cy + huy - hvy;
-            const brX = cx + hux + hvx;
-            const brY = cy + huy + hvy;
-            const blX = cx - hux + hvx;
-            const blY = cy - huy + hvy;
-
-            const minX = Math.min(tlX, trX, brX, blX);
-            const maxX = Math.max(tlX, trX, brX, blX);
-            const minY = Math.min(tlY, trY, brY, blY);
-            const maxY = Math.max(tlY, trY, brY, blY);
-            if (maxX < -24 || minX > w + 24 || maxY < -24 || minY > h + 24) continue;
-
-            const spanPx = Math.max(Math.hypot(ux, uy), Math.hypot(vx, vy));
-            if (spanPx >= 2.0) {
-                const loadedImg = ensureImageLoaded(uImg.url, true);
-                if (loadedImg) {
-                    ctx.setTransform(dpr * ux, dpr * uy, dpr * vx, dpr * vy, dpr * cx, dpr * cy);
-                    if (isScreenBlend) {
-                        ctx.globalCompositeOperation = 'source-over';
-                        ctx.globalAlpha = alpha * 0.76;
-                        ctx.fillStyle = '#050912';
-                        ctx.fillRect(-0.5, -0.5, 1.0, 1.0);
-                        ctx.globalCompositeOperation = 'screen';
-                        ctx.globalAlpha = alpha;
-                        ctx.drawImage(loadedImg, -0.5, -0.5, 1.0, 1.0);
-                    } else {
-                        ctx.globalCompositeOperation = 'source-over';
-                        ctx.globalAlpha = alpha;
-                        ctx.drawImage(loadedImg, -0.5, -0.5, 1.0, 1.0);
-                    }
+        if (spanPx >= 2.0) {
+            const loadedImg = ensureImageLoaded(uImg.url, true);
+            if (loadedImg) {
+                ctx.setTransform(dpr * ux, dpr * uy, dpr * vx, dpr * vy, dpr * cx, dpr * cy);
+                if (isScreenBlend) {
+                    ctx.globalCompositeOperation = 'source-over';
+                    ctx.globalAlpha = alpha * 0.76;
+                    ctx.fillStyle = '#050912';
+                    ctx.fillRect(-0.5, -0.5, 1.0, 1.0);
+                    ctx.globalCompositeOperation = 'screen';
+                    ctx.globalAlpha = alpha;
+                    ctx.drawImage(loadedImg, -0.5, -0.5, 1.0, 1.0);
+                } else {
+                    ctx.globalCompositeOperation = 'source-over';
+                    ctx.globalAlpha = alpha;
+                    ctx.drawImage(loadedImg, -0.5, -0.5, 1.0, 1.0);
                 }
             }
+        }
 
-            if (keepBorders || spanPx >= 12.0) {
-                pushVisibleUserPhoto(
-                    uImg,
-                    cx,
-                    cy,
-                    tlX,
-                    tlY,
-                    trX,
-                    trY,
-                    brX,
-                    brY,
-                    blX,
-                    blY,
-                    spanPx
-                );
+        if (isAlignTarget) {
+            const topMidX = 0.5 * (tlX + trX);
+            const topMidY = 0.5 * (tlY + trY);
+            const upLen = Math.hypot(vx, vy) || 1.0;
+            const upScreenX = -vx / upLen;
+            const upScreenY = -vy / upLen;
+            lastAlignHit.valid = true;
+            lastAlignHit.cx = cx;
+            lastAlignHit.cy = cy;
+            lastAlignHit.ux = ux;
+            lastAlignHit.uy = uy;
+            lastAlignHit.vx = vx;
+            lastAlignHit.vy = vy;
+            lastAlignHit.tlX = tlX;
+            lastAlignHit.tlY = tlY;
+            lastAlignHit.trX = trX;
+            lastAlignHit.trY = trY;
+            lastAlignHit.brX = brX;
+            lastAlignHit.brY = brY;
+            lastAlignHit.blX = blX;
+            lastAlignHit.blY = blY;
+            lastAlignHit.topMidX = topMidX;
+            lastAlignHit.topMidY = topMidY;
+            lastAlignHit.rotX = topMidX + 26.0 * upScreenX;
+            lastAlignHit.rotY = topMidY + 26.0 * upScreenY;
+        } else if (showUserImageBorders.value || spanPx >= 12.0) {
+            pushVisibleUserPhoto(
+                uImg,
+                cx,
+                cy,
+                tlX,
+                tlY,
+                trX,
+                trY,
+                brX,
+                brY,
+                blX,
+                blY,
+                spanPx
+            );
+        }
+        return true;
+    };
+
+    const renderUserPhotosLayer = () => {
+        visibleUserPhotosCount = 0;
+        lastAlignHit.valid = false;
+        const activeAlignId = aligningPhotoId.value;
+        const activeAlignGeom = aligningPreparedGeometry.value;
+        const userImgs = mappedUserSkyImages.value;
+        const hasStatic = showUserImages.value && Array.isArray(userImgs) && userImgs.length > 0;
+        if (!hasStatic && !activeAlignGeom) return;
+
+        if (hasStatic) {
+            for (let i = 0; i < userImgs.length; i++) {
+                const uImg = userImgs[i];
+                if (activeAlignId && uImg.id === activeAlignId) continue;
+                projectSingleUserPhoto(uImg, null, false);
             }
+        }
+
+        if (activeAlignGeom && aligningDraft.value) {
+            const pAlpha = Math.max(
+                0.12,
+                Math.min(1.0, Number(aligningDraft.value.previewOpacity) || 0.68)
+            );
+            projectSingleUserPhoto(activeAlignGeom, pAlpha, true);
         }
 
         ctx.globalCompositeOperation = 'source-over';
@@ -4416,6 +4577,75 @@ const drawSkyCanvas = () => {
         ctx.restore();
     }
 
+    // 7.6 Interactive User-Photo Visual Alignment Handles (Move, 4-Corner Scale, Top-Stem Rotate)
+    if (aligningDraft.value && lastAlignHit.valid) {
+        const hMode = alignHoverMode.value;
+        ctx.save();
+
+        // Outer soft glow + crisp cyan-amber dashed frame
+        ctx.strokeStyle = 'rgba(45, 212, 191, 0.35)';
+        ctx.lineWidth = 4.6;
+        ctx.beginPath();
+        ctx.moveTo(lastAlignHit.tlX, lastAlignHit.tlY);
+        ctx.lineTo(lastAlignHit.trX, lastAlignHit.trY);
+        ctx.lineTo(lastAlignHit.brX, lastAlignHit.brY);
+        ctx.lineTo(lastAlignHit.blX, lastAlignHit.blY);
+        ctx.closePath();
+        ctx.stroke();
+
+        ctx.strokeStyle = '#2dd4bf';
+        ctx.lineWidth = 1.9;
+        ctx.setLineDash([6, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Center crosshair (+)
+        ctx.strokeStyle = 'rgba(253, 224, 71, 0.9)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(lastAlignHit.cx - 7, lastAlignHit.cy);
+        ctx.lineTo(lastAlignHit.cx + 7, lastAlignHit.cy);
+        ctx.moveTo(lastAlignHit.cx, lastAlignHit.cy - 7);
+        ctx.lineTo(lastAlignHit.cx, lastAlignHit.cy + 7);
+        ctx.stroke();
+
+        // Top rotation stem & knob
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(lastAlignHit.topMidX, lastAlignHit.topMidY);
+        ctx.lineTo(lastAlignHit.rotX, lastAlignHit.rotY);
+        ctx.stroke();
+
+        ctx.fillStyle = hMode === 'align_rotate' ? '#fde047' : '#0f172a';
+        ctx.strokeStyle = hMode === 'align_rotate' ? '#f59e0b' : '#38bdf8';
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.arc(lastAlignHit.rotX, lastAlignHit.rotY, 6.2, 0, TAU);
+        ctx.fill();
+        ctx.stroke();
+
+        // 4 Corner scale handles
+        const corners = [
+            [lastAlignHit.tlX, lastAlignHit.tlY],
+            [lastAlignHit.trX, lastAlignHit.trY],
+            [lastAlignHit.brX, lastAlignHit.brY],
+            [lastAlignHit.blX, lastAlignHit.blY]
+        ];
+        ctx.fillStyle = hMode === 'align_scale' ? '#5eead4' : '#0f172a';
+        ctx.strokeStyle = '#2dd4bf';
+        ctx.lineWidth = 1.9;
+        for (let c = 0; c < 4; c++) {
+            const [hx, hy] = corners[c];
+            ctx.beginPath();
+            ctx.rect(hx - 4.8, hy - 4.8, 9.6, 9.6);
+            ctx.fill();
+            ctx.stroke();
+        }
+
+        ctx.restore();
+    }
+
     // 8. Constellation Names (ORION, MONOCEROS, LEPUS — saturated cobalt with dark halo)
     if (showConstellations.value && fov >= 7 && preparedSky) {
         ctx.font = '600 11px system-ui, -apple-system, sans-serif';
@@ -4989,6 +5219,35 @@ const beginPanGesture = (clientX, clientY, forceTimeDrag = false) => {
     panMoved = false;
     panStartScreen = { x: clientX, y: clientY };
 
+    if (!forceTimeDrag && aligningDraft.value && canvasRectValid) {
+        const px = clientX - canvasLeft;
+        const py = clientY - canvasTop;
+        const alignHit = hitTestAlignPhoto(px, py);
+        if (alignHit) {
+            panDragKind = alignHit;
+            isDraggingAlign.value = true;
+            isDraggingFov.value = false;
+            const d = aligningDraft.value;
+            if (alignHit === 'align_move') {
+                alignDragStart.dx = lastAlignHit.cx - px;
+                alignDragStart.dy = lastAlignHit.cy - py;
+            } else if (alignHit === 'align_scale') {
+                alignDragStart.startDist = Math.max(
+                    12.0,
+                    Math.hypot(px - lastAlignHit.cx, py - lastAlignHit.cy)
+                );
+                alignDragStart.startFovW = d.fov_w;
+                alignDragStart.startFovH = d.fov_h;
+            } else if (alignHit === 'align_rotate') {
+                const cam = getActiveCameraBasis();
+                const startPa = computeSkyPaFromScreenPoint(px, py, d.ra, d.dec, cam);
+                alignDragStart.rotOffsetDeg = d.rotation_deg - startPa;
+            }
+            return;
+        }
+    }
+    isDraggingAlign.value = false;
+
     if (!forceTimeDrag && hasValidSensorFov.value && canvasRectValid) {
         const px = clientX - canvasLeft;
         const py = clientY - canvasTop;
@@ -5049,6 +5308,44 @@ const flushPointerFrame = () => {
         const dx = ptr.clientX - panStartScreen.x;
         const dy = ptr.clientY - panStartScreen.y;
         if (dx * dx + dy * dy > 9) panMoved = true;
+
+        if (
+            (panDragKind === 'align_move' ||
+                panDragKind === 'align_scale' ||
+                panDragKind === 'align_rotate') &&
+            aligningDraft.value
+        ) {
+            const d = aligningDraft.value;
+            const cam = getActiveCameraBasis();
+            if (panDragKind === 'align_move') {
+                const tx = Math.max(6, Math.min(viewportW.value - 6, ptr.px + alignDragStart.dx));
+                const ty = Math.max(6, Math.min(viewportH.value - 6, ptr.py + alignDragStart.dy));
+                const skyPt = screenToSky(tx, ty, cam);
+                patchAligningDraft({
+                    ra: Number(skyPt.ra.toFixed(5)),
+                    dec: Number(skyPt.dec.toFixed(5))
+                });
+                updateStatusReadout(skyPt.ra, skyPt.dec);
+            } else if (panDragKind === 'align_scale') {
+                const curDist = Math.max(
+                    4.0,
+                    Math.hypot(ptr.px - lastAlignHit.cx, ptr.py - lastAlignHit.cy)
+                );
+                const ratio = curDist / Math.max(alignDragStart.startDist, 1.0);
+                patchAligningDraft({
+                    fov_w: Number((alignDragStart.startFovW * ratio).toFixed(4)),
+                    fov_h: Number((alignDragStart.startFovH * ratio).toFixed(4))
+                });
+            } else if (panDragKind === 'align_rotate') {
+                const curPa = computeSkyPaFromScreenPoint(ptr.px, ptr.py, d.ra, d.dec, cam);
+                const nextRot = (((curPa + alignDragStart.rotOffsetDeg) % 360) + 360) % 360;
+                patchAligningDraft({
+                    rotation_deg: Number(nextRot.toFixed(2))
+                });
+            }
+            drawSkyCanvas();
+            return;
+        }
 
         if (panDragKind === 'fov') {
             const tx = Math.max(12, Math.min(viewportW.value - 12, ptr.px + fovDragOffset.dx));
@@ -5121,14 +5418,20 @@ const flushPointerFrame = () => {
     const skyPt = screenToSky(ptr.px, ptr.py);
     updateStatusReadout(skyPt.ra, skyPt.dec);
 
-    const fovHover = hitTestSensorFov(ptr.px, ptr.py);
+    const alignHit = aligningDraft.value ? hitTestAlignPhoto(ptr.px, ptr.py) : '';
     let needsDraw = false;
+    if (alignHit !== alignHoverMode.value) {
+        alignHoverMode.value = alignHit;
+        needsDraw = true;
+    }
+
+    const fovHover = alignHit ? false : hitTestSensorFov(ptr.px, ptr.py);
     if (fovHover !== isHoveringFov.value) {
         isHoveringFov.value = fovHover;
         needsDraw = true;
     }
 
-    const hit = fovHover ? null : findHitItem(ptr.px, ptr.py);
+    const hit = alignHit || fovHover ? null : findHitItem(ptr.px, ptr.py);
     if (
         hit?.name !== hoveredItem.value?.name ||
         hit?.kind !== hoveredItem.value?.kind
@@ -5256,6 +5559,13 @@ const onDoubleClick = (e) => {
 };
 
 const finishPanSync = () => {
+    if (
+        panDragKind === 'align_move' ||
+        panDragKind === 'align_scale' ||
+        panDragKind === 'align_rotate'
+    ) {
+        return;
+    }
     if (panDragKind === 'fov') {
         emitSensorCenterIfChanged(true);
         updateStatusReadout(fovRa.value, fovDec.value, true);
@@ -5282,8 +5592,17 @@ const finishPanSync = () => {
 const onMouseUp = (e) => {
     const wasPanning = isPanning.value;
     const wasFovDrag = panDragKind === 'fov';
+    const wasAlignDrag =
+        panDragKind === 'align_move' ||
+        panDragKind === 'align_scale' ||
+        panDragKind === 'align_rotate';
     isPanning.value = false;
     isDraggingFov.value = false;
+    isDraggingAlign.value = false;
+    if (wasAlignDrag) {
+        scheduleDraw();
+        return;
+    }
     if (wasPanning && !panMoved) {
         if (canvasRectValid || refreshCanvasRect()) {
             const px = e.clientX - canvasLeft;
@@ -5310,7 +5629,9 @@ const onMouseLeave = () => {
     const hadHoverFov = isHoveringFov.value;
     isPanning.value = false;
     isDraggingFov.value = false;
+    isDraggingAlign.value = false;
     isHoveringFov.value = false;
+    alignHoverMode.value = '';
     pendingPointer = null;
     if (wasPanning) {
         finishPanSync();
@@ -5370,6 +5691,7 @@ const onTouchEnd = (e) => {
         const wasPanning = isPanning.value;
         isPanning.value = false;
         isDraggingFov.value = false;
+        isDraggingAlign.value = false;
         pinchStartDist = 0;
         if (wasPanning) {
             finishPanSync();
@@ -5385,6 +5707,10 @@ const onKeyDown = (e) => {
     if (e.key === 'Shift') {
         isShiftHeld.value = true;
     } else if (e.key === 'Escape') {
+        if (aligningDraft.value) {
+            cancelInteractivePhotoAlignment();
+            return;
+        }
         emit('close');
     }
 };
@@ -5671,10 +5997,12 @@ onUnmounted(() => {
         class="sky-context-root"
         ref="containerRef"
         :class="{
-            'is-panning': isPanning && !isDraggingFov,
-            'is-dragging-fov': isDraggingFov,
-            'is-hovering-fov': isHoveringFov && !isDraggingFov,
-            'has-hover-hit': Boolean(hoveredItem) && !isHoveringFov
+            'is-panning': isPanning && !isDraggingFov && !isDraggingAlign,
+            'is-dragging-fov': isDraggingFov || isDraggingAlign,
+            'is-hovering-fov': (isHoveringFov || alignHoverMode === 'align_move') && !isDraggingFov && !isDraggingAlign,
+            'is-hovering-scale': alignHoverMode === 'align_scale' && !isDraggingAlign,
+            'is-hovering-rotate': alignHoverMode === 'align_rotate' && !isDraggingAlign,
+            'has-hover-hit': Boolean(hoveredItem) && !isHoveringFov && !alignHoverMode
         }"
         @mousedown="onMouseDown"
         @mousemove="onMouseMove"
@@ -5846,6 +6174,61 @@ onUnmounted(() => {
             >
                 <span>↺ Reset FOV</span>
             </button>
+        </div>
+
+        <!-- Interactive User-Photo Visual Alignment HUD Toolbar -->
+        <div
+            v-if="aligningDraft"
+            class="sky-align-hud"
+            @mousedown.stop
+            @mouseup.stop
+            @dblclick.stop
+            @touchstart.stop
+            @touchend.stop
+        >
+            <div class="align-hud-top">
+                <span class="align-hud-title" :title="aligningDraft.filename">
+                    ✥ Aligning: <strong>{{ aligningDraft.label }}</strong>
+                </span>
+                <span class="align-hud-coords">
+                    RA {{ aligningDraft.ra.toFixed(2) }}° · Dec {{ aligningDraft.dec.toFixed(2) }}° ·
+                    {{ aligningDraft.fov_w.toFixed(2) }}°×{{ aligningDraft.fov_h.toFixed(2) }}° ·
+                    PA {{ aligningDraft.rotation_deg.toFixed(1) }}°
+                </span>
+            </div>
+            <div class="align-hud-controls">
+                <label class="align-opacity-ctrl" title="See-through opacity for lining up stars against the sky chart">
+                    <span>Opacity</span>
+                    <input
+                        type="range"
+                        min="0.15"
+                        max="1"
+                        step="0.05"
+                        v-model.number="aligningDraft.previewOpacity"
+                        @input="refreshAligningDraftGeometry"
+                    />
+                </label>
+                <button type="button" class="align-mini-btn" @click="nudgeAlignScale(0.95)" title="Shrink FOV by 5%">− FOV</button>
+                <button type="button" class="align-mini-btn" @click="nudgeAlignScale(1.05)" title="Expand FOV by 5%">+ FOV</button>
+                <button type="button" class="align-mini-btn" @click="nudgeAlignRotation(-1)" title="Rotate -1°">↺ -1°</button>
+                <button type="button" class="align-mini-btn" @click="nudgeAlignRotation(1)" title="Rotate +1°">↻ +1°</button>
+                <button
+                    type="button"
+                    class="align-mini-btn"
+                    :class="{ active: aligningDraft.flip_x }"
+                    @click="toggleAlignFlipH"
+                    title="Toggle horizontal mirror parity"
+                >
+                    ⇄ Flip H
+                </button>
+                <button type="button" class="align-mini-btn" @click="toggleAlignFlipV" title="Flip vertically">⇅ Flip V</button>
+                <button type="button" class="align-save-btn" @click="commitInteractivePhotoAlignment" title="Save visual alignment">
+                    ✓ Save
+                </button>
+                <button type="button" class="align-cancel-btn" @click="cancelInteractivePhotoAlignment" title="Cancel alignment (Esc)">
+                    ✕
+                </button>
+            </div>
         </div>
 
         <!-- Top-Right Quick Actions & Zoom (Layer toggles live in Left Panel -> Sky View) -->
@@ -6042,6 +6425,112 @@ onUnmounted(() => {
 
 .sky-context-root.is-hovering-fov {
     cursor: move;
+}
+
+.sky-context-root.is-hovering-scale {
+    cursor: nwse-resize;
+}
+
+.sky-context-root.is-hovering-rotate {
+    cursor: crosshair;
+}
+
+.sky-align-hud {
+    position: absolute;
+    top: 52px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 36;
+    background: rgba(9, 15, 26, 0.94);
+    border: 1px solid rgba(45, 212, 191, 0.62);
+    border-radius: 9px;
+    padding: 7px 11px;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.72);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: calc(100% - 24px);
+    color: #e2e8f0;
+}
+
+.align-hud-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 0.75rem;
+}
+
+.align-hud-title {
+    color: #5eead4;
+}
+
+.align-hud-coords {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.71rem;
+    color: #cbd5e1;
+}
+
+.align-hud-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.align-opacity-ctrl {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin: 0 4px 0 0;
+    font-size: 0.7rem;
+    color: #94a3b8;
+}
+
+.align-opacity-ctrl input {
+    width: 68px;
+    margin: 0;
+}
+
+.align-mini-btn,
+.align-save-btn,
+.align-cancel-btn {
+    padding: 3px 8px;
+    margin: 0;
+    border-radius: 5px;
+    font-size: 0.71rem;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.9);
+    color: #cbd5e1;
+}
+
+.align-mini-btn:hover {
+    border-color: rgba(148, 163, 184, 0.55);
+    color: #ffffff;
+}
+
+.align-mini-btn.active {
+    border-color: #2dd4bf;
+    color: #5eead4;
+    background: rgba(13, 148, 136, 0.25);
+}
+
+.align-save-btn {
+    background: rgba(16, 185, 129, 0.32);
+    border-color: rgba(16, 185, 129, 0.68);
+    color: #d1fae5;
+}
+
+.align-save-btn:hover {
+    background: rgba(16, 185, 129, 0.5);
+}
+
+.align-cancel-btn:hover {
+    border-color: rgba(239, 68, 68, 0.6);
+    color: #fca5a5;
 }
 
 .sky-context-root.has-hover-hit:not(.is-panning):not(.is-dragging-fov):not(.is-hovering-fov) {

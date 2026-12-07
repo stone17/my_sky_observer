@@ -18,7 +18,13 @@ import {
     pickNativeUserImagesFolder,
     clearUserImagesFolder,
     updateUserImageOverride,
-    loadUserImagesFromBrowserFiles
+    loadUserImagesFromBrowserFiles,
+    plateSolverStatus,
+    solvingImageIds,
+    fetchPlateSolverStatus,
+    savePlateSolverSettings,
+    solveUserSkyImage,
+    startInteractivePhotoAlignment
 } from '../utils/userSkyImages.js';
 import { locateInSkyView } from '../utils/skyViewOptions.js';
 import { computeSensorFov } from '../utils/fov.js';
@@ -26,13 +32,24 @@ import { pushErrorToast } from '../utils/toast.js';
 
 const props = defineProps({
     settings: { type: Object, default: () => ({}) },
-    objects: { type: Array, default: () => [] }
+    objects: { type: Array, default: () => [] },
+    selectedObject: { type: Object, default: null }
 });
 
 const folderInput = ref('');
 const browserDirInputRef = ref(null);
 const editingId = ref(null);
 const targetSearchQuery = ref('');
+const showSolverConfig = ref(false);
+const isBatchSolving = ref(false);
+let cancelBatchSolveFlag = false;
+
+const solverForm = ref({
+    astap_path: '',
+    astrometry_api_key: '',
+    astrometry_api_url: 'https://nova.astrometry.net',
+    timeout_sec: 120
+});
 
 const editForm = ref({
     label: '',
@@ -46,11 +63,19 @@ const editForm = ref({
 
 watch(
     isUserImagesModalOpen,
-    (open) => {
+    async (open) => {
         if (open) {
             ensureUserImagesLoaded();
             folderInput.value =
                 userImagesSourceMode.value === 'local' ? userImagesFolder.value : '';
+            const st = await fetchPlateSolverStatus();
+            if (st?.config) {
+                solverForm.value.astap_path = st.config.astap_path || '';
+                solverForm.value.astrometry_api_url =
+                    st.config.astrometry_api_url || 'https://nova.astrometry.net';
+                solverForm.value.timeout_sec = st.config.timeout_sec || 120;
+                solverForm.value.astrometry_api_key = '';
+            }
         } else {
             editingId.value = null;
         }
@@ -65,8 +90,97 @@ watch(userImagesFolder, (next) => {
 });
 
 const unmappedCount = computed(() =>
-    userSkyImages.value.filter((it) => !it.mapped).length
+    userSkyImages.value.filter((it) => !it.mapped || it.needs_review).length
 );
+
+const astapReady = computed(() => Boolean(plateSolverStatus.value?.astap?.available));
+const astrometryReady = computed(() => Boolean(plateSolverStatus.value?.astrometry_net?.available));
+
+const handleSaveSolverSettings = async () => {
+    const payload = {
+        astap_path: solverForm.value.astap_path,
+        astrometry_api_url: solverForm.value.astrometry_api_url,
+        timeout_sec: solverForm.value.timeout_sec
+    };
+    if (solverForm.value.astrometry_api_key.trim()) {
+        payload.astrometry_api_key = solverForm.value.astrometry_api_key.trim();
+    }
+    const res = await savePlateSolverSettings(payload);
+    if (res.ok) {
+        solverForm.value.astrometry_api_key = '';
+    }
+};
+
+const handleClearAstrometryKey = async () => {
+    await savePlateSolverSettings({ astrometry_api_key: '' });
+    solverForm.value.astrometry_api_key = '';
+};
+
+const handleSolveSingle = async (item, solverName) => {
+    if (solverName === 'astap' && !astapReady.value) {
+        showSolverConfig.value = true;
+        pushErrorToast(
+            'Local ASTAP was not auto-detected. Install ASTAP or set its executable path in Plate Solving Settings below.',
+            'ASTAP Not Configured'
+        );
+        return;
+    }
+    if (solverName === 'astrometry_net' && !astrometryReady.value) {
+        showSolverConfig.value = true;
+        pushErrorToast(
+            'Enter your free nova.astrometry.net API key (or local ansvr URL) in Plate Solving Settings below.',
+            'Astrometry.net Key Required'
+        );
+        return;
+    }
+    await solveUserSkyImage(item, solverName);
+};
+
+const handleBatchSolve = async (solverName) => {
+    if (isBatchSolving.value) {
+        cancelBatchSolveFlag = true;
+        return;
+    }
+    const targets = userSkyImages.value.filter((it) => !it.mapped || it.needs_review);
+    if (targets.length === 0) return;
+
+    if (solverName === 'astap' && !astapReady.value) {
+        showSolverConfig.value = true;
+        pushErrorToast('Set your ASTAP path in Plate Solving Settings first.', 'ASTAP Not Detected');
+        return;
+    }
+    if (solverName === 'astrometry_net' && !astrometryReady.value) {
+        showSolverConfig.value = true;
+        pushErrorToast('Set your Astrometry.net API key in Plate Solving Settings first.', 'API Key Required');
+        return;
+    }
+
+    isBatchSolving.value = true;
+    cancelBatchSolveFlag = false;
+    try {
+        for (const item of targets) {
+            if (cancelBatchSolveFlag) break;
+            await solveUserSkyImage(item, solverName);
+        }
+    } finally {
+        isBatchSolving.value = false;
+        cancelBatchSolveFlag = false;
+    }
+};
+
+const handleStartVisualAlign = (item) => {
+    const fallbackRa = Number.isFinite(Number(props.selectedObject?.ra))
+        ? Number(props.selectedObject.ra)
+        : 83.822;
+    const fallbackDec = Number.isFinite(Number(props.selectedObject?.dec))
+        ? Number(props.selectedObject.dec)
+        : -5.391;
+    startInteractivePhotoAlignment(item, {
+        fallbackRa,
+        fallbackDec,
+        settings: props.settings
+    });
+};
 
 const triggerBrowserFolderInput = () => {
     if (browserDirInputRef.value) {
@@ -99,6 +213,8 @@ const handleBrowserFilesSelected = async (evt) => {
 
 const formatSourceBadge = (item) => {
     const src = item.meta_source || 'unmapped';
+    if (src === 'astap_solved') return { text: 'ASTAP Solved', cls: 'solved' };
+    if (src === 'astrometry_solved') return { text: 'Astrometry.net', cls: 'solved' };
     if (src === 'fits_wcs') return { text: 'FITS WCS', cls: 'solved' };
     if (src === 'avm_xmp' || src === 'sidecar_xmp') return { text: 'AVM / XMP', cls: 'solved' };
     if (src === 'sidecar_wcs') return { text: '.WCS Sidecar', cls: 'solved' };
@@ -412,15 +528,117 @@ onUnmounted(() => {
                         </div>
                     </div>
 
+                    <!-- Plate Solving Settings (Local ASTAP CLI & Online Astrometry.net API) -->
+                    <div class="uimg-panel solver-config-panel">
+                        <div class="solver-header-row" @click="showSolverConfig = !showSolverConfig">
+                            <div class="solver-status-pills">
+                                <span class="mini-lbl">Plate Solvers:</span>
+                                <span class="solver-pill" :class="{ ready: astapReady }">
+                                    ⚡ ASTAP: {{ astapReady ? 'Ready' : 'Not found' }}
+                                </span>
+                                <span class="solver-pill" :class="{ ready: astrometryReady }">
+                                    🌐 Astrometry.net: {{ astrometryReady ? 'Ready' : 'No API key' }}
+                                </span>
+                            </div>
+                            <button type="button" class="uimg-btn compact">
+                                {{ showSolverConfig ? '▾ Hide Settings' : '⚙ Solver Settings' }}
+                            </button>
+                        </div>
+
+                        <div v-if="showSolverConfig" class="solver-drawer">
+                            <div class="edit-grid">
+                                <div class="col-span-2">
+                                    <label class="mini-lbl">
+                                        Local ASTAP Executable / Folder Path
+                                        <span v-if="plateSolverStatus.astap?.executable" class="detected-note">
+                                            (Detected: {{ plateSolverStatus.astap.executable }})
+                                        </span>
+                                    </label>
+                                    <input
+                                        type="text"
+                                        v-model="solverForm.astap_path"
+                                        placeholder="Leave blank to auto-detect (e.g. C:\Program Files\ASTAP\astap_cli.exe)"
+                                        class="uimg-input compact"
+                                    />
+                                </div>
+                                <div>
+                                    <label class="mini-lbl">
+                                        Astrometry.net API Key
+                                        <span v-if="plateSolverStatus.config?.has_astrometry_api_key" class="detected-note">
+                                            (✓ Saved)
+                                        </span>
+                                    </label>
+                                    <input
+                                        type="password"
+                                        v-model="solverForm.astrometry_api_key"
+                                        :placeholder="
+                                            plateSolverStatus.config?.has_astrometry_api_key
+                                                ? '•••••••• (enter new key to replace)'
+                                                : 'Paste free API key from nova.astrometry.net'
+                                        "
+                                        class="uimg-input compact"
+                                    />
+                                </div>
+                                <div>
+                                    <label class="mini-lbl">Astrometry.net Server URL</label>
+                                    <input
+                                        type="text"
+                                        v-model="solverForm.astrometry_api_url"
+                                        placeholder="https://nova.astrometry.net or http://127.0.0.1:8080"
+                                        class="uimg-input compact"
+                                    />
+                                </div>
+                            </div>
+                            <div class="solver-save-row">
+                                <span class="uimg-hint">
+                                    <strong>Tip:</strong> ASTAP solves stacks/FITS in ~1–2s offline; Astrometry.net blind-solves heavily edited/cropped JPEGs; <strong>✥ Align</strong> lets you place any photo visually on the Sky Map.
+                                </span>
+                                <div class="solver-btn-group">
+                                    <button
+                                        v-if="plateSolverStatus.config?.has_astrometry_api_key"
+                                        type="button"
+                                        class="uimg-btn compact danger"
+                                        @click="handleClearAstrometryKey"
+                                    >
+                                        Clear Key
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="uimg-btn primary compact"
+                                        @click="handleSaveSolverSettings"
+                                    >
+                                        ✓ Save Solver Settings
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Discovered Images List -->
                     <div class="uimg-list-section">
                         <div class="list-header-row">
                             <span class="list-title">
                                 Images in Folder ({{ mappedUserSkyImages.length }} mapped / {{ userSkyImages.length }} total)
                             </span>
-                            <span v-if="unmappedCount > 0" class="unmapped-warn">
-                                {{ unmappedCount }} unmapped — click ✎ Edit to set coordinates &amp; FOV
-                            </span>
+                            <div v-if="unmappedCount > 0" class="batch-solve-bar">
+                                <button
+                                    type="button"
+                                    class="uimg-btn compact"
+                                    @click="handleBatchSolve('astap')"
+                                    :title="isBatchSolving ? 'Stop batch solving' : 'Solve unmapped/estimated images offline with local ASTAP'"
+                                >
+                                    {{ isBatchSolving ? '🛑 Stop Batch' : `⚡ Solve Unmapped via ASTAP (${unmappedCount})` }}
+                                </button>
+                                <button
+                                    v-if="!isBatchSolving"
+                                    type="button"
+                                    class="uimg-btn compact"
+                                    @click="handleBatchSolve('astrometry_net')"
+                                    title="Blind-solve unmapped/estimated images online with Astrometry.net"
+                                >
+                                    🌐 Solve via Astrometry.net
+                                </button>
+                            </div>
                         </div>
 
                         <div v-if="userSkyImages.length === 0" class="empty-note">
@@ -463,22 +681,48 @@ onUnmounted(() => {
 
                                     <div class="photo-actions">
                                         <button
+                                            type="button"
+                                            class="row-btn align"
+                                            title="Visually drag, rotate, and scale this image directly against the stars on the Sky View"
+                                            @click="handleStartVisualAlign(img)"
+                                        >
+                                            ✥ Align
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="row-btn solve"
+                                            :disabled="Boolean(solvingImageIds[img.id])"
+                                            title="Plate-solve offline with local ASTAP CLI"
+                                            @click="handleSolveSingle(img, 'astap')"
+                                        >
+                                            {{ solvingImageIds[img.id] === 'astap' ? '⟳ ASTAP…' : '⚡ ASTAP' }}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="row-btn solve"
+                                            :disabled="Boolean(solvingImageIds[img.id])"
+                                            title="Blind plate-solve edited/cropped image via Astrometry.net API"
+                                            @click="handleSolveSingle(img, 'astrometry_net')"
+                                        >
+                                            {{ solvingImageIds[img.id] === 'astrometry_net' ? '⟳ Nova…' : '🌐 Nova' }}
+                                        </button>
+                                        <button
                                             v-if="img.mapped"
                                             type="button"
                                             class="row-btn locate"
                                             title="Open Sky View centered on this image"
                                             @click="handleLocatePhoto(img)"
                                         >
-                                            ⌖ Locate
+                                            ⌖
                                         </button>
                                         <button
                                             type="button"
                                             class="row-btn"
                                             :class="{ active: editingId === img.id }"
-                                            title="Edit coordinates, FOV, rotation, or parity"
+                                            title="Edit coordinates, FOV, rotation, or parity numerically"
                                             @click="startEditing(img)"
                                         >
-                                            ✎ Edit
+                                            ✎
                                         </button>
                                         <button
                                             v-if="img.mapped"
@@ -1019,6 +1263,93 @@ onUnmounted(() => {
 .row-btn.locate:hover {
     border-color: rgba(56, 189, 248, 0.6);
     color: #7dd3fc;
+}
+
+.row-btn.align {
+    border-color: rgba(45, 212, 191, 0.45);
+    color: #99f6e4;
+}
+
+.row-btn.align:hover {
+    background: rgba(13, 148, 136, 0.28);
+    border-color: #2dd4bf;
+    color: #ffffff;
+}
+
+.row-btn.solve:hover:not(:disabled) {
+    border-color: rgba(251, 191, 36, 0.6);
+    color: #fde68a;
+}
+
+.row-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
+}
+
+.solver-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    cursor: pointer;
+}
+
+.solver-status-pills {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.solver-pill {
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.8);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: #94a3b8;
+}
+
+.solver-pill.ready {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(16, 185, 129, 0.48);
+    color: #6ee7b7;
+}
+
+.solver-drawer {
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(148, 163, 184, 0.16);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.detected-note {
+    font-weight: 400;
+    color: #5eead4;
+    margin-left: 4px;
+}
+
+.solver-save-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.solver-btn-group {
+    display: flex;
+    gap: 6px;
+}
+
+.batch-solve-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
 }
 
 .photo-edit-drawer {

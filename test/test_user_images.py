@@ -414,3 +414,271 @@ def test_user_images_api_endpoints_overrides_and_security(tmp_path, monkeypatch)
     clr_res = client.post("/api/user-images/folder", json={"folder": ""})
     assert clr_res.status_code == 200
     assert client.get(f"/api/user-images/file/{mapped_img['id']}").status_code == 404
+
+
+def test_astap_cli_solver_spd_hours_autofov_fallback_and_clean_folder(tmp_path, monkeypatch):
+    import asyncio
+    import subprocess
+    import backend.plate_solver as ps_mod
+    from backend.plate_solver import AstapCliSolver
+
+    fake_exe = tmp_path / "astap_cli.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    photo_dir = tmp_path / "user_photos"
+    photo_dir.mkdir()
+    img_path = photo_dir / "M31_cropped.jpg"
+    Image.new("RGB", (600, 400), color=(20, 30, 50)).save(img_path)
+
+    recorded_cmds = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        recorded_cmds.append(list(cmd))
+        out_idx = cmd.index("-o")
+        out_base = cmd[out_idx + 1]
+        fov_arg = cmd[cmd.index("-fov") + 1]
+
+        if fov_arg != "0":
+            # Simulate fixed rig-FOV pass failing on a heavily cropped export
+            with open(f"{out_base}.ini", "w", encoding="utf-8") as f:
+                f.write("PLTSOLVD=F\nWARNING=Scale mismatch on cropped image\n")
+        else:
+            # Auto-FOV (-fov 0) pass succeeds
+            with open(f"{out_base}.ini", "w", encoding="utf-8") as f:
+                f.write(
+                    "PLTSOLVD=T\n"
+                    "CRPIX1=300.5\nCRPIX2=200.5\n"
+                    "CRVAL1=10.6847\nCRVAL2=41.2687\n"
+                    "CD1_1=-0.0015\nCD1_2=0.0\nCD2_1=0.0\nCD2_2=0.0015\n"
+                    "DIMENSIONS=600 x 400\n"
+                )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ps_mod.subprocess, "run", fake_subprocess_run)
+
+    solver = AstapCliSolver()
+    settings = {
+        "plate_solver": {"astap_path": str(fake_exe), "timeout_sec": 30},
+        "telescope": {"focal_length": 400.0},
+        "camera": {"sensor_width": 23.5, "sensor_height": 15.6},
+    }
+
+    solved = asyncio.run(
+        solver.solve_file(
+            filepath=str(img_path),
+            width_px=600,
+            height_px=400,
+            settings=settings,
+        )
+    )
+
+    assert len(recorded_cmds) == 2
+    # Pass 1 used filename-matched M 31 hints in ASTAP hours (-ra) and South Polar Distance (-spd = dec + 90)
+    cmd1 = recorded_cmds[0]
+    ra_hours = float(cmd1[cmd1.index("-ra") + 1])
+    spd_deg = float(cmd1[cmd1.index("-spd") + 1])
+    assert abs(ra_hours - (10.6847 / 15.0)) < 0.02
+    assert abs(spd_deg - (41.2687 + 90.0)) < 0.05
+
+    # Pass 2 retried with -fov 0 and solved the cropped image
+    assert recorded_cmds[1][recorded_cmds[1].index("-fov") + 1] == "0"
+    assert solved["meta_source"] == "astap_solved"
+    assert solved["is_plate_solved"] is True
+    assert abs(solved["fov_w"] - 0.9) < 0.01
+    assert abs(solved["fov_h"] - 0.6) < 0.01
+
+    # User's photo directory was never polluted with temporary .ini or .wcs files
+    assert os.listdir(photo_dir) == ["M31_cropped.jpg"]
+
+
+def test_astrometry_net_solver_downscaled_upload_and_wcs_rescale(tmp_path, monkeypatch):
+    import asyncio
+    import backend.plate_solver as ps_mod
+    from backend.plate_solver import AstrometryNetSolver
+
+    # Large 2400x1600 JPEG -> solver downscales to 1600x1067 before uploading
+    img_path = tmp_path / "edited_sho.jpg"
+    Image.new("RGB", (2400, 1600), color=(25, 45, 70)).save(img_path)
+
+    async def fast_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(ps_mod.asyncio, "sleep", fast_sleep)
+
+    class FakeResp:
+        def __init__(self, status_code=200, payload=None, content=b""):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.content = content
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, files=None):
+            if url.endswith("/api/login"):
+                return FakeResp(200, {"status": "success", "session": "sess_abc"})
+            if url.endswith("/api/upload"):
+                req_cfg = __import__("json").loads(data["request-json"])
+                assert req_cfg["publicly_visible"] == "n"
+                assert "file" in files
+                return FakeResp(200, {"status": "success", "subid": 77})
+            return FakeResp(404)
+
+        async def get(self, url):
+            if url.endswith("/api/submissions/77"):
+                return FakeResp(200, {"jobs": [501]})
+            if url.endswith("/api/jobs/501"):
+                return FakeResp(200, {"status": "success"})
+            if url.endswith("/wcs_file/501"):
+                # Astrometry.net top-down JPEG WCS on downscaled 1600x1067 upload:
+                # 1600 * 0.002 = 3.20 deg width, 1067 * 0.002 = 2.134 deg height, North Up East Left
+                hdr = fits.Header()
+                hdr["COMMENT"] = "Created by the Astrometry.net suite"
+                hdr["IMAGEW"] = 1600
+                hdr["IMAGEH"] = 1067
+                hdr["CTYPE1"] = "RA---TAN"
+                hdr["CTYPE2"] = "DEC--TAN"
+                hdr["CRVAL1"] = 83.822
+                hdr["CRVAL2"] = -5.391
+                hdr["CRPIX1"] = 800.5
+                hdr["CRPIX2"] = 534.0
+                hdr["CD1_1"] = -0.002
+                hdr["CD1_2"] = 0.0
+                hdr["CD2_1"] = 0.0
+                hdr["CD2_2"] = -0.002  # Top-down JPEG: +y is South (-Dec)
+                return FakeResp(200, content=hdr.tostring(sep="\n").encode("ascii"))
+            return FakeResp(404)
+
+    monkeypatch.setattr(ps_mod.httpx, "AsyncClient", FakeAsyncClient)
+
+    solver = AstrometryNetSolver()
+    settings = {
+        "plate_solver": {
+            "astrometry_api_key": "test_secret_key",
+            "astrometry_api_url": "https://nova.astrometry.net",
+            "timeout_sec": 30,
+        }
+    }
+    solved = asyncio.run(solver.solve_file(str(img_path), settings=settings))
+    assert solved["meta_source"] == "astrometry_solved"
+    assert solved["is_plate_solved"] is True
+    assert abs(solved["ra"] - 83.822) < 0.01
+    assert abs(solved["dec"] - (-5.391)) < 0.01
+    assert abs(solved["fov_w"] - 3.20) < 0.02
+    assert abs(solved["fov_h"] - 2.134) < 0.02
+    assert abs(solved["rotation_deg"] - 0.0) < 0.1 or abs(solved["rotation_deg"] - 360.0) < 0.1
+    assert solved["flip_x"] is False
+
+
+def test_solver_api_endpoints_and_persisted_solved_badge(tmp_path, monkeypatch):
+    from functools import partial
+
+    user_settings_file = tmp_path / "settings_user.yaml"
+    fav_file = tmp_path / "favorites.yaml"
+    cache_dir = tmp_path / "image_cache"
+    overrides_file = tmp_path / "overrides.json"
+    photo_dir = tmp_path / "photos"
+    photo_dir.mkdir()
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (320, 200), color=(30, 40, 60)).save(img_buf, format="JPEG")
+    raw_jpg = img_buf.getvalue()
+    (photo_dir / "mystery_nebula.jpg").write_bytes(raw_jpg)
+
+    monkeypatch.setattr(
+        main_mod,
+        "load_settings",
+        partial(cfg.load_settings, user_file=str(user_settings_file), favorites_file=str(fav_file)),
+    )
+    monkeypatch.setattr(
+        main_mod,
+        "save_settings",
+        partial(cfg.save_settings, user_file=str(user_settings_file), favorites_file=str(fav_file)),
+    )
+    cfg.invalidate_settings_cache()
+
+    isolated_mgr = UserImageManager(cache_dir=str(cache_dir), overrides_file=str(overrides_file))
+    monkeypatch.setattr(main_mod, "user_image_manager", isolated_mgr)
+
+    async def mock_solve_file(filepath, width_px=0, height_px=0, settings=None, hints=None):
+        return {
+            "ra": 274.7,
+            "dec": -13.8,
+            "fov_w": 1.6,
+            "fov_h": 1.0,
+            "rotation_deg": 45.0,
+            "flip_x": False,
+            "meta_source": "astap_solved",
+            "is_plate_solved": True,
+        }
+
+    async def mock_solve_bytes(filename, raw_bytes, settings=None, hints=None):
+        return {
+            "ra": 83.63,
+            "dec": 22.01,
+            "fov_w": 0.8,
+            "fov_h": 0.5,
+            "rotation_deg": 12.0,
+            "flip_x": False,
+            "meta_source": "astrometry_solved",
+            "is_plate_solved": True,
+        }
+
+    monkeypatch.setattr(main_mod.plate_solver_registry.astap, "solve_file", mock_solve_file)
+    monkeypatch.setattr(main_mod.plate_solver_registry.astrometry, "solve_bytes", mock_solve_bytes)
+
+    client = TestClient(main_mod.app)
+
+    # 1. Validate solver settings endpoint & SSRF scheme rejection
+    bad_url_res = client.post(
+        "/api/user-images/solver-settings",
+        json={"astrometry_api_url": "file:///etc/passwd"},
+    )
+    assert bad_url_res.status_code == 400
+
+    ok_cfg_res = client.post(
+        "/api/user-images/solver-settings",
+        json={
+            "astrometry_api_key": "my_nova_key",
+            "astrometry_api_url": "https://nova.astrometry.net",
+            "timeout_sec": 90,
+        },
+    )
+    assert ok_cfg_res.status_code == 200
+    assert ok_cfg_res.json()["config"]["has_astrometry_api_key"] is True
+    assert ok_cfg_res.json()["astrometry_net"]["available"] is True
+
+    # 2. Configure folder & solve unmapped local photo -> persists astap_solved badge
+    scan_res = client.post("/api/user-images/folder", json={"folder": str(photo_dir)})
+    img_id = scan_res.json()["images"][0]["id"]
+
+    solve_res = client.post(
+        "/api/user-images/solve",
+        json={"image_id": img_id, "solver": "astap"},
+    )
+    assert solve_res.status_code == 200
+    solved_item = solve_res.json()["images"][0]
+    assert solved_item["mapped"] is True
+    assert solved_item["meta_source"] == "astap_solved"
+    assert solved_item["is_plate_solved"] is True
+    assert abs(solved_item["ra"] - 274.7) < 1e-4
+
+    # 3. Solve uploaded browser-folder photo via solve-upload
+    up_solve = client.post(
+        "/api/user-images/solve-upload",
+        data={"solver": "astrometry_net", "hints_json": "{}"},
+        files={"file": ("crab.jpg", raw_jpg, "image/jpeg")},
+    )
+    assert up_solve.status_code == 200
+    assert up_solve.json()["solved"]["meta_source"] == "astrometry_solved"
+

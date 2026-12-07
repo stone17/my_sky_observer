@@ -27,7 +27,8 @@ import {
     requestEnterFrameMode,
     savedEphemerides,
     ephemeridesVersion,
-    ensureEphemeridesLoaded
+    ensureEphemeridesLoaded,
+    pendingSkyMapCenter
 } from './utils/skyViewOptions.js';
 import { ensureUserImagesLoaded } from './utils/userSkyImages.js';
 import {
@@ -2225,6 +2226,19 @@ onUnmounted(() => {
     stopStream();
 });
 
+watch(pendingSkyMapCenter, (req) => {
+    if (req && !selectedObject.value) {
+        selectedObject.value = objects.value[0] || {
+            name: req.label || 'Sky Position',
+            common_name: '',
+            ra: req.ra,
+            dec: req.dec,
+            is_custom: true,
+            status: 'live'
+        };
+    }
+});
+
 watch(clientSettings, () => {
     if (!isInitializing) saveSettings({});
 }, { deep: true });
@@ -2392,6 +2406,7 @@ watch(clientSettings, () => {
         <UserImagesModal
             :settings="settings"
             :objects="objects"
+            :selected-object="selectedObject"
         />
 
         <!-- Persistent Dismissible Toast Notifications -->

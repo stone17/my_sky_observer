@@ -184,6 +184,7 @@ _NON_PROFILE_KEYS = (
     "location",
     "nina_host",
     "user_images_folder",
+    "plate_solver",
     "active_profile",
     "profiles",
     "image_server",

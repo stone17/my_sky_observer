@@ -2,7 +2,8 @@ import { ref, shallowRef, watch } from 'vue';
 import { makeTangentBasis } from './skyAtlas.js';
 import { DEG2RAD, RAD2DEG, wrapRaDeg } from './observingTime.js';
 import { computeSensorFov } from './fov.js';
-import { pushErrorToast } from './toast.js';
+import { locateInSkyView } from './skyViewOptions.js';
+import { pushErrorToast, pushToast } from './toast.js';
 
 const STORAGE_KEYS = {
     showUserImages: 'sky_observer_show_user_images_v1',
@@ -80,6 +81,24 @@ export const mappedUserSkyImages = shallowRef([]);
 export const isLoadingUserImages = ref(false);
 export const userImagesVersion = ref(0);
 
+// --- Plate Solver Status & In-Flight Tracking ---
+export const plateSolverStatus = ref({
+    astap: { available: false, executable: '' },
+    astrometry_net: { available: false, has_api_key: false, api_url: 'https://nova.astrometry.net' },
+    config: {
+        astap_path: '',
+        astrometry_api_url: 'https://nova.astrometry.net',
+        has_astrometry_api_key: false,
+        timeout_sec: 120
+    }
+});
+export const solvingImageIds = ref({}); // { [imageId]: 'astap' | 'astrometry_net' }
+
+// --- Interactive Sky View Visual Alignment State ---
+export const aligningPhotoId = ref(null);
+export const aligningDraft = ref(null);
+export const aligningPreparedGeometry = shallowRef(null);
+
 watch(showUserImages, (val) => {
     try {
         window.localStorage?.setItem(STORAGE_KEYS.showUserImages, val ? '1' : '0');
@@ -121,6 +140,7 @@ watch(showUserImageBorders, (val) => {
 let loadedOnce = false;
 let fetchPromise = null;
 const activeBlobUrls = new Set();
+const browserFilesById = new Map();
 
 const revokeActiveBlobUrls = () => {
     for (const url of activeBlobUrls) {
@@ -131,6 +151,7 @@ const revokeActiveBlobUrls = () => {
         }
     }
     activeBlobUrls.clear();
+    browserFilesById.clear();
 };
 
 const readBrowserOverrides = () => {
@@ -402,16 +423,28 @@ export const updateUserImageOverride = async (item, patch) => {
             delete cur.rotation_deg;
             delete cur.flip_x;
             delete cur.manual;
+            delete cur.solved_source;
+        } else if (patch.solved_source === 'astap_solved' || patch.solved_source === 'astrometry_solved') {
+            for (const fk of ['ra', 'dec', 'fov_w', 'fov_h', 'rotation_deg']) {
+                if (patch[fk] !== undefined && patch[fk] !== null && Number.isFinite(Number(patch[fk]))) {
+                    cur[fk] = Number(patch[fk]);
+                }
+            }
+            if (patch.flip_x !== undefined) cur.flip_x = Boolean(patch.flip_x);
+            cur.solved_source = patch.solved_source;
+            delete cur.manual;
         } else {
             for (const fk of ['ra', 'dec', 'fov_w', 'fov_h', 'rotation_deg']) {
                 if (patch[fk] !== undefined && patch[fk] !== null && Number.isFinite(Number(patch[fk]))) {
                     cur[fk] = Number(patch[fk]);
                     cur.manual = true;
+                    delete cur.solved_source;
                 }
             }
             if (patch.flip_x !== undefined) {
                 cur.flip_x = Boolean(patch.flip_x);
                 cur.manual = true;
+                delete cur.solved_source;
             }
         }
         if (patch.visible !== undefined) cur.visible = Boolean(patch.visible);
@@ -422,13 +455,17 @@ export const updateUserImageOverride = async (item, patch) => {
         const nextList = userSkyImages.value.map((existing) => {
             if (existing.id !== item.id) return existing;
             const merged = { ...existing, ...cur, override_key: key };
-            if (
-                cur.manual &&
+            const hasCoords =
                 Number.isFinite(Number(merged.ra)) &&
                 Number.isFinite(Number(merged.dec)) &&
                 Number.isFinite(Number(merged.fov_w)) &&
-                Number.isFinite(Number(merged.fov_h))
-            ) {
+                Number.isFinite(Number(merged.fov_h));
+            if (cur.solved_source && hasCoords) {
+                merged.mapped = true;
+                merged.meta_source = cur.solved_source;
+                merged.is_plate_solved = true;
+                merged.needs_review = false;
+            } else if (cur.manual && hasCoords) {
                 merged.mapped = true;
                 merged.meta_source = 'manual';
                 merged.needs_review = false;
@@ -954,16 +991,21 @@ export const loadUserImagesFromBrowserFiles = async (fileList, settings = {}, ca
                 }
 
                 baseItem.override_key = ovKey;
+                browserFilesById.set(baseItem.id, file);
                 const ov = overrides[ovKey];
                 if (ov && typeof ov === 'object') {
                     Object.assign(baseItem, ov);
-                    if (
-                        ov.manual &&
+                    const hasCoords =
                         Number.isFinite(Number(baseItem.ra)) &&
                         Number.isFinite(Number(baseItem.dec)) &&
                         Number.isFinite(Number(baseItem.fov_w)) &&
-                        Number.isFinite(Number(baseItem.fov_h))
-                    ) {
+                        Number.isFinite(Number(baseItem.fov_h));
+                    if (ov.solved_source && hasCoords) {
+                        baseItem.mapped = true;
+                        baseItem.meta_source = ov.solved_source;
+                        baseItem.is_plate_solved = true;
+                        baseItem.needs_review = false;
+                    } else if (ov.manual && hasCoords) {
                         baseItem.mapped = true;
                         baseItem.meta_source = 'manual';
                         baseItem.needs_review = false;
@@ -993,4 +1035,245 @@ export const loadUserImagesFromBrowserFiles = async (fileList, settings = {}, ca
     } finally {
         isLoadingUserImages.value = false;
     }
+};
+
+// --- PLATE SOLVING CLIENT ACTIONS (ASTAP CLI & ASTROMETRY.NET API) ---
+
+export const fetchPlateSolverStatus = async () => {
+    try {
+        const resp = await fetch('/api/user-images/solver-status');
+        if (resp.ok) {
+            plateSolverStatus.value = await resp.json();
+        }
+    } catch {
+        // Ignore background status probe errors
+    }
+    return plateSolverStatus.value;
+};
+
+export const savePlateSolverSettings = async (patch) => {
+    try {
+        const resp = await fetch('/api/user-images/solver-settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch || {})
+        });
+        if (!resp.ok) {
+            const body = await resp.json().catch(() => ({}));
+            throw new Error(body.detail || `Failed to save solver settings (HTTP ${resp.status})`);
+        }
+        const data = await resp.json();
+        plateSolverStatus.value = data;
+        pushToast('Plate-solving settings saved.', {
+            title: 'Solver Settings',
+            type: 'info',
+            autoCloseMs: 3200
+        });
+        return { ok: true, data };
+    } catch (err) {
+        pushErrorToast(err.message || 'Could not save plate-solving settings.', 'Solver Settings Error');
+        return { ok: false, error: err.message };
+    }
+};
+
+export const solveUserSkyImage = async (item, solverName = 'astap', explicitHints = {}) => {
+    if (!item?.id) return { ok: false };
+    if (solvingImageIds.value[item.id]) return { ok: false };
+
+    solvingImageIds.value = { ...solvingImageIds.value, [item.id]: solverName };
+    const hints = { ...explicitHints };
+    if (hints.ra === undefined && Number.isFinite(Number(item.ra))) hints.ra = Number(item.ra);
+    if (hints.dec === undefined && Number.isFinite(Number(item.dec))) hints.dec = Number(item.dec);
+    if (hints.fov_w === undefined && Number.isFinite(Number(item.fov_w))) hints.fov_w = Number(item.fov_w);
+    if (hints.fov_h === undefined && Number.isFinite(Number(item.fov_h))) hints.fov_h = Number(item.fov_h);
+
+    const solverLabel = solverName === 'astap' ? 'ASTAP' : 'Astrometry.net';
+
+    try {
+        if (userImagesSourceMode.value === 'browser') {
+            const fileObj = browserFilesById.get(item.id);
+            if (!fileObj) {
+                throw new Error('Browser file reference expired; please re-select the folder.');
+            }
+            const formData = new FormData();
+            formData.append('file', fileObj, item.filename || fileObj.name);
+            formData.append('solver', solverName);
+            formData.append('hints_json', JSON.stringify(hints));
+
+            const resp = await fetch('/api/user-images/solve-upload', {
+                method: 'POST',
+                body: formData
+            });
+            if (!resp.ok) {
+                const body = await resp.json().catch(() => ({}));
+                throw new Error(body.detail || `${solverLabel} solve failed (HTTP ${resp.status})`);
+            }
+            const data = await resp.json();
+            const solved = data.solved;
+            await updateUserImageOverride(item, {
+                ra: solved.ra,
+                dec: solved.dec,
+                fov_w: solved.fov_w,
+                fov_h: solved.fov_h,
+                rotation_deg: solved.rotation_deg,
+                flip_x: solved.flip_x,
+                solved_source: solverName === 'astap' ? 'astap_solved' : 'astrometry_solved',
+                visible: true
+            });
+            showUserImages.value = true;
+            pushToast(
+                `Solved "${item.label || item.filename}" (${solved.fov_w.toFixed(2)}° × ${solved.fov_h.toFixed(2)}°, PA ${solved.rotation_deg.toFixed(1)}°).`,
+                { title: `${solverLabel} Plate Solve`, type: 'info', autoCloseMs: 4500 }
+            );
+            return { ok: true, solved };
+        }
+
+        const resp = await fetch('/api/user-images/solve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                image_id: item.id,
+                solver: solverName,
+                hints
+            })
+        });
+        if (!resp.ok) {
+            const body = await resp.json().catch(() => ({}));
+            throw new Error(body.detail || `${solverLabel} solve failed (HTTP ${resp.status})`);
+        }
+        const data = await resp.json();
+        if (Array.isArray(data.images)) {
+            applyPreparedImageList(data.images);
+        }
+        showUserImages.value = true;
+        const s = data.solved;
+        if (s) {
+            pushToast(
+                `Solved "${item.label || item.filename}" (${s.fov_w.toFixed(2)}° × ${s.fov_h.toFixed(2)}°, PA ${s.rotation_deg.toFixed(1)}°).`,
+                { title: `${solverLabel} Plate Solve`, type: 'info', autoCloseMs: 4500 }
+            );
+        }
+        return { ok: true, solved: data.solved };
+    } catch (err) {
+        pushErrorToast(
+            `${item.label || item.filename}: ${err.message || 'Plate-solving failed.'}`,
+            `${solverLabel} Plate-Solve Failed`
+        );
+        return { ok: false, error: err.message };
+    } finally {
+        const nextMap = { ...solvingImageIds.value };
+        delete nextMap[item.id];
+        solvingImageIds.value = nextMap;
+    }
+};
+
+// --- INTERACTIVE SKY VIEW VISUAL ALIGNMENT ACTIONS ---
+
+export const refreshAligningDraftGeometry = () => {
+    const d = aligningDraft.value;
+    if (!d) {
+        aligningPreparedGeometry.value = null;
+        userImagesVersion.value++;
+        return;
+    }
+    aligningPreparedGeometry.value = prepareUserSkyImageGeometry({
+        ...d,
+        mapped: true,
+        visible: true
+    });
+    userImagesVersion.value++;
+};
+
+export const startInteractivePhotoAlignment = (
+    item,
+    { fallbackRa = 83.822, fallbackDec = -5.391, settings = {} } = {}
+) => {
+    if (!item || !item.url) return;
+
+    const aspect =
+        item.width_px > 0 && item.height_px > 0 ? item.width_px / item.height_px : 1.5;
+    let initFovW = Number(item.fov_w);
+    let initFovH = Number(item.fov_h);
+    if (!Number.isFinite(initFovW) || !Number.isFinite(initFovH) || initFovW <= 0 || initFovH <= 0) {
+        const sFov = computeSensorFov(settings?.telescope, settings?.camera);
+        const major = sFov.w > 0 && sFov.h > 0 ? Math.max(sFov.w, sFov.h) : 2.0;
+        initFovW = aspect >= 1.0 ? major : major * aspect;
+        initFovH = aspect >= 1.0 ? major / aspect : major;
+    }
+
+    const initRa =
+        item.mapped && Number.isFinite(Number(item.ra)) ? wrapRaDeg(Number(item.ra)) : wrapRaDeg(fallbackRa);
+    const initDec =
+        item.mapped && Number.isFinite(Number(item.dec))
+            ? Math.max(-89.99, Math.min(89.99, Number(item.dec)))
+            : Math.max(-89.99, Math.min(89.99, Number(fallbackDec)));
+
+    aligningPhotoId.value = item.id;
+    aligningDraft.value = {
+        id: item.id,
+        label: item.label || item.filename || 'Sky Photo',
+        filename: item.filename || '',
+        url: item.url,
+        width_px: item.width_px || 1000,
+        height_px: item.height_px || 667,
+        aspectRatio: aspect,
+        lockAspect: true,
+        previewOpacity: 0.68,
+        ra: Number(initRa.toFixed(5)),
+        dec: Number(initDec.toFixed(5)),
+        fov_w: Number(initFovW.toFixed(4)),
+        fov_h: Number(initFovH.toFixed(4)),
+        rotation_deg: Number(Number(item.rotation_deg || 0).toFixed(2)),
+        flip_x: Boolean(item.flip_x),
+        originalItem: item
+    };
+
+    showUserImages.value = true;
+    closeUserImagesModal();
+    refreshAligningDraftGeometry();
+
+    const targetMapFov = Math.max(1.5, Math.min(90.0, Math.max(initFovW, initFovH) * 2.8));
+    locateInSkyView(initRa, initDec, item.label || item.filename, targetMapFov);
+};
+
+export const patchAligningDraft = (patch) => {
+    const d = aligningDraft.value;
+    if (!d || !patch) return;
+    Object.assign(d, patch);
+    d.ra = wrapRaDeg(d.ra);
+    d.dec = Math.max(-89.99, Math.min(89.99, d.dec));
+    d.fov_w = Math.max(0.02, Math.min(165.0, d.fov_w));
+    d.fov_h = Math.max(0.02, Math.min(165.0, d.fov_h));
+    d.rotation_deg = ((Number(d.rotation_deg) % 360) + 360) % 360;
+    refreshAligningDraftGeometry();
+};
+
+export const cancelInteractivePhotoAlignment = () => {
+    aligningPhotoId.value = null;
+    aligningDraft.value = null;
+    aligningPreparedGeometry.value = null;
+    userImagesVersion.value++;
+};
+
+export const commitInteractivePhotoAlignment = async () => {
+    const d = aligningDraft.value;
+    if (!d || !d.originalItem) return false;
+    const ok = await updateUserImageOverride(d.originalItem, {
+        ra: Number(d.ra.toFixed(6)),
+        dec: Number(d.dec.toFixed(6)),
+        fov_w: Number(d.fov_w.toFixed(5)),
+        fov_h: Number(d.fov_h.toFixed(5)),
+        rotation_deg: Number(d.rotation_deg.toFixed(3)),
+        flip_x: Boolean(d.flip_x),
+        visible: true
+    });
+    if (ok) {
+        cancelInteractivePhotoAlignment();
+        pushToast(`Saved sky placement for "${d.label}".`, {
+            title: 'Photo Aligned',
+            type: 'info',
+            autoCloseMs: 3200
+        });
+    }
+    return ok;
 };

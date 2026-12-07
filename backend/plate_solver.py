@@ -1,0 +1,721 @@
+import asyncio
+import io
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from abc import ABC, abstractmethod
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import httpx
+import numpy as np
+from astropy.io import fits
+from PIL import Image
+
+from .user_images_service import (
+    FITS_EXTS,
+    FilenameCatalogExtractor,
+    SidecarWcsExtractor,
+    _astro_array_to_uint8_rgb,
+    _clamp_dec_deg,
+    _parse_float,
+    _wrap_ra_deg,
+)
+
+
+def normalize_plate_solver_settings(settings: dict) -> dict:
+    """Ensure settings['plate_solver'] has normalized keys and safe defaults."""
+    raw = settings.get("plate_solver")
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    cfg["astap_path"] = str(cfg.get("astap_path") or "").strip()
+    cfg["astrometry_api_key"] = str(cfg.get("astrometry_api_key") or "").strip()
+    api_url = str(cfg.get("astrometry_api_url") or "https://nova.astrometry.net").strip()
+    cfg["astrometry_api_url"] = api_url.rstrip("/") or "https://nova.astrometry.net"
+    try:
+        cfg["timeout_sec"] = max(10, min(300, int(cfg.get("timeout_sec") or 120)))
+    except (TypeError, ValueError):
+        cfg["timeout_sec"] = 120
+    settings["plate_solver"] = cfg
+    return cfg
+
+
+def validate_astrometry_api_url(raw_url: str) -> str:
+    """Validate that the Astrometry.net endpoint URL uses http/https and a valid host."""
+    cleaned = str(raw_url or "https://nova.astrometry.net").strip().rstrip("/")
+    if not cleaned:
+        return "https://nova.astrometry.net"
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid Astrometry.net API URL: {raw_url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("Astrometry.net API URL must not embed credentials")
+    return cleaned
+
+
+def _prepare_image_for_solving(
+    filepath: Optional[str] = None,
+    raw_bytes: Optional[bytes] = None,
+    filename: str = "image.jpg",
+    max_dim_px: int = 1600,
+    output_format: str = "JPEG",
+) -> Tuple[bytes, int, int, int, int]:
+    """
+    Decode a disk file or raw bytes (.fits, .tif, .png, .jpg, .webp), stretch if linear FITS/16-bit,
+    and encode as an 8-bit RGB JPEG or PNG suitable for plate-solving.
+    Returns (encoded_bytes, orig_width, orig_height, out_width, out_height).
+    """
+    ext = os.path.splitext(filepath or filename)[1].lower()
+
+    if ext in FITS_EXTS:
+        if filepath:
+            hdul_ctx = fits.open(filepath, memmap=False)
+        else:
+            hdul_ctx = fits.open(io.BytesIO(raw_bytes or b""), memmap=False)
+        with hdul_ctx as hdul:
+            img_data = None
+            for hdu in hdul:
+                if hdu.data is not None and hdu.data.ndim >= 2:
+                    img_data = hdu.data
+                    break
+            if img_data is None:
+                raise ValueError("FITS file contains no 2D/3D image HDU")
+            orig_h = int(img_data.shape[-2])
+            orig_w = int(img_data.shape[-1])
+            rgb_u8 = np.flipud(_astro_array_to_uint8_rgb(img_data))
+            pil_im = Image.fromarray(rgb_u8, mode="RGB")
+    else:
+        src = filepath if filepath else io.BytesIO(raw_bytes or b"")
+        with Image.open(src) as im:
+            orig_w, orig_h = int(im.width), int(im.height)
+            if im.mode in ("RGB", "RGBA", "L"):
+                pil_im = im.convert("RGB")
+            else:
+                rgb_u8 = _astro_array_to_uint8_rgb(np.asarray(im))
+                pil_im = Image.fromarray(rgb_u8, mode="RGB")
+
+    if max_dim_px > 0 and max(pil_im.width, pil_im.height) > max_dim_px:
+        pil_im.thumbnail((max_dim_px, max_dim_px), Image.Resampling.LANCZOS)
+
+    out_w, out_h = int(pil_im.width), int(pil_im.height)
+    buf = io.BytesIO()
+    if output_format.upper() == "PNG":
+        pil_im.save(buf, format="PNG")
+    else:
+        pil_im.save(buf, format="JPEG", quality=92)
+    return buf.getvalue(), orig_w, orig_h, out_w, out_h
+
+
+class PlateSolver(ABC):
+    """Abstract base class for local and remote astrometric plate solvers."""
+
+    solver_id: str = "base"
+
+    @abstractmethod
+    def get_status(self, settings: Optional[dict] = None) -> dict:
+        """Return availability and configuration status for this solver."""
+
+    @abstractmethod
+    async def solve_file(
+        self,
+        filepath: str,
+        width_px: int = 0,
+        height_px: int = 0,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        """Plate-solve a file on disk and return linear TAN sky placement dict."""
+
+    @abstractmethod
+    async def solve_bytes(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        """Plate-solve uploaded image bytes and return linear TAN sky placement dict."""
+
+    @staticmethod
+    def build_ConsolidatedHints(
+        filename: str,
+        width_px: int,
+        height_px: int,
+        settings: Optional[dict],
+        explicit_hints: Optional[dict],
+    ) -> dict:
+        """Consolidate explicit user hints, filename DSO match, and active equipment FOV."""
+        h_in = explicit_hints if isinstance(explicit_hints, dict) else {}
+        ra = _parse_float(h_in.get("ra"))
+        dec = _parse_float(h_in.get("dec"))
+        fov_w = _parse_float(h_in.get("fov_w"))
+        fov_h = _parse_float(h_in.get("fov_h"))
+        radius = _parse_float(h_in.get("radius")) or 35.0
+        blind_fallback = h_in.get("blind_fallback", True) is not False
+
+        if (ra is None or dec is None) and filename:
+            fn_hit = FilenameCatalogExtractor().extract(
+                filename, width_px, height_px, context={"settings": settings}
+            )
+            if fn_hit is not None:
+                if ra is None:
+                    ra = fn_hit.get("ra")
+                if dec is None:
+                    dec = fn_hit.get("dec")
+                if fov_h is None:
+                    fov_h = fn_hit.get("fov_h")
+                if fov_w is None:
+                    fov_w = fn_hit.get("fov_w")
+
+        if fov_h is None and width_px > 0 and height_px > 0:
+            rig_w, rig_h = FilenameCatalogExtractor._compute_rig_fov_deg(
+                settings, width_px, height_px
+            )
+            fov_w = fov_w or rig_w
+            fov_h = rig_h
+
+        return {
+            "ra": _wrap_ra_deg(ra) if ra is not None else None,
+            "dec": _clamp_dec_deg(dec) if (dec is not None and -90.0 <= dec <= 90.0) else None,
+            "fov_w": fov_w if (fov_w is not None and 0.01 <= fov_w <= 170.0) else None,
+            "fov_h": fov_h if (fov_h is not None and 0.01 <= fov_h <= 170.0) else None,
+            "radius": max(1.0, min(180.0, radius)),
+            "blind_fallback": blind_fallback,
+        }
+
+
+class AstapCliSolver(PlateSolver):
+    """Local offline plate-solver invoking ASTAP CLI (astap_cli / astap)."""
+
+    solver_id = "astap"
+
+    @staticmethod
+    def resolve_executable(settings: Optional[dict] = None) -> Optional[str]:
+        ps_cfg = (settings or {}).get("plate_solver") or {}
+        configured = str(
+            ps_cfg.get("astap_path") or (settings or {}).get("astap_path") or ""
+        ).strip()
+        if configured:
+            expanded = os.path.abspath(os.path.expanduser(configured))
+            if os.path.isfile(expanded):
+                return expanded
+            if os.path.isdir(expanded):
+                for bin_name in ("astap_cli.exe", "astap.exe", "astap_cli", "astap"):
+                    cand = os.path.join(expanded, bin_name)
+                    if os.path.isfile(cand):
+                        return cand
+
+        for cmd in ("astap_cli", "astap"):
+            found = shutil.which(cmd)
+            if found and os.path.isfile(found):
+                return os.path.abspath(found)
+
+        candidates: List[str] = []
+        if sys.platform == "win32":
+            prog_files = [
+                os.environ.get("ProgramFiles", r"C:\Program Files"),
+                os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                r"C:\ASTAP",
+            ]
+            for base in prog_files:
+                if not base:
+                    continue
+                astap_dir = base if base.lower().endswith("astap") else os.path.join(base, "ASTAP")
+                candidates.append(os.path.join(astap_dir, "astap_cli.exe"))
+                candidates.append(os.path.join(astap_dir, "astap.exe"))
+        elif sys.platform == "darwin":
+            candidates.extend(
+                [
+                    "/Applications/ASTAP.app/Contents/MacOS/astap_cli",
+                    "/Applications/ASTAP.app/Contents/MacOS/astap",
+                    "/usr/local/bin/astap_cli",
+                    "/usr/local/bin/astap",
+                ]
+            )
+        else:
+            candidates.extend(
+                [
+                    "/opt/astap/astap_cli",
+                    "/opt/astap/astap",
+                    "/usr/bin/astap_cli",
+                    "/usr/bin/astap",
+                    "/usr/local/bin/astap_cli",
+                ]
+            )
+
+        for cand in candidates:
+            if os.path.isfile(cand):
+                return os.path.abspath(cand)
+        return None
+
+    def get_status(self, settings: Optional[dict] = None) -> dict:
+        exe = self.resolve_executable(settings)
+        return {
+            "available": exe is not None,
+            "executable": exe or "",
+        }
+
+    @staticmethod
+    def _extract_ini_warning(ini_path: str) -> str:
+        if not os.path.isfile(ini_path):
+            return ""
+        notes: List[str] = []
+        try:
+            with open(ini_path, "r", encoding="utf-8", errors="ignore") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if line.upper().startswith(("ERROR=", "WARNING=")):
+                        val = line.split("=", 1)[1].strip()
+                        if val:
+                            notes.append(val)
+        except Exception:
+            pass
+        return " ".join(notes).strip()
+
+    def _run_astap_sync(
+        self,
+        exe_path: str,
+        input_filepath: str,
+        orig_w: int,
+        orig_h: int,
+        hints: dict,
+        timeout_sec: int,
+    ) -> dict:
+        with tempfile.TemporaryDirectory(prefix="skyobs_astap_") as tmpdir:
+            ext = os.path.splitext(input_filepath)[1].lower()
+            staged_input = input_filepath
+
+            # Convert WebP (unsupported natively by ASTAP) into a lossless temp PNG
+            if ext == ".webp":
+                png_bytes, _, _, _, _ = _prepare_image_for_solving(
+                    filepath=input_filepath, max_dim_px=0, output_format="PNG"
+                )
+                staged_input = os.path.join(tmpdir, "input.png")
+                with open(staged_input, "wb") as f:
+                    f.write(png_bytes)
+
+            attempts: List[List[str]] = []
+            ra = hints.get("ra")
+            dec = hints.get("dec")
+            fov_h = hints.get("fov_h")
+            radius = hints.get("radius") or 35.0
+
+            # Pass 1: Fast hinted solve when FOV (and optionally RA/Dec) are available
+            if fov_h is not None:
+                cmd1 = [exe_path, "-f", staged_input, "-wcs", "-fov", f"{fov_h:.4f}"]
+                if ra is not None and dec is not None:
+                    cmd1.extend(
+                        [
+                            "-ra",
+                            f"{ra / 15.0:.6f}",
+                            "-spd",
+                            f"{dec + 90.0:.6f}",
+                            "-r",
+                            f"{radius:.1f}",
+                        ]
+                    )
+                else:
+                    cmd1.extend(["-r", "180"])
+                attempts.append(cmd1)
+
+            # Pass 2: Auto-FOV (-fov 0) fallback for cropped / different-lens images
+            if hints.get("blind_fallback", True) or not attempts:
+                cmd2 = [exe_path, "-f", staged_input, "-wcs", "-fov", "0"]
+                if ra is not None and dec is not None:
+                    cmd2.extend(
+                        [
+                            "-ra",
+                            f"{ra / 15.0:.6f}",
+                            "-spd",
+                            f"{dec + 90.0:.6f}",
+                            "-r",
+                            f"{max(radius, 45.0):.1f}",
+                        ]
+                    )
+                else:
+                    cmd2.extend(["-r", "180"])
+                attempts.append(cmd2)
+
+            last_warning = ""
+            for idx, base_cmd in enumerate(attempts):
+                out_base = os.path.join(tmpdir, f"solve_{idx}")
+                cmd = [*base_cmd, "-o", out_base]
+                try:
+                    subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=max(15, timeout_sec),
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError(
+                        f"ASTAP timed out after {timeout_sec}s while solving image."
+                    ) from exc
+                except OSError as exc:
+                    raise ValueError(f"Failed to launch ASTAP '{exe_path}': {exc}") from exc
+
+                wcs_path = f"{out_base}.wcs"
+                ini_path = f"{out_base}.ini"
+
+                if os.path.isfile(wcs_path):
+                    with open(wcs_path, "rb") as wf:
+                        parsed = SidecarWcsExtractor.parse_wcs_bytes(
+                            wf.read(), orig_w, orig_h
+                        )
+                    if parsed is not None:
+                        parsed["meta_source"] = "astap_solved"
+                        parsed["is_plate_solved"] = True
+                        return parsed
+
+                if os.path.isfile(ini_path):
+                    with open(ini_path, "r", encoding="utf-8", errors="ignore") as inf:
+                        ini_text = inf.read()
+                    parsed_ini = SidecarWcsExtractor.parse_astap_ini_text(
+                        ini_text, orig_w, orig_h
+                    )
+                    if parsed_ini is not None:
+                        parsed_ini["meta_source"] = "astap_solved"
+                        parsed_ini["is_plate_solved"] = True
+                        return parsed_ini
+                    warn = self._extract_ini_warning(ini_path)
+                    if warn:
+                        last_warning = warn
+
+            detail = f" ({last_warning})" if last_warning else ""
+            raise ValueError(
+                f"ASTAP could not plate-solve this image{detail}. "
+                "For heavily stretched or cropped photos, try Astrometry.net or Align on Sky."
+            )
+
+    async def solve_file(
+        self,
+        filepath: str,
+        width_px: int = 0,
+        height_px: int = 0,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        exe = self.resolve_executable(settings)
+        if not exe:
+            raise ValueError(
+                "ASTAP executable was not found. Install ASTAP or set the ASTAP path in Plate Solving Settings."
+            )
+        if not os.path.isfile(filepath):
+            raise ValueError(f"Image file not found: {filepath}")
+
+        w, h = width_px, height_px
+        if w <= 0 or h <= 0:
+            _, w, h, _, _ = await asyncio.to_thread(
+                _prepare_image_for_solving, filepath, None, os.path.basename(filepath), 256
+            )
+
+        ps_cfg = normalize_plate_solver_settings(dict(settings or {}))
+        merged_hints = self.build_ConsolidatedHints(
+            os.path.basename(filepath), w, h, settings, hints
+        )
+        return await asyncio.to_thread(
+            self._run_astap_sync,
+            exe,
+            filepath,
+            w,
+            h,
+            merged_hints,
+            ps_cfg["timeout_sec"],
+        )
+
+    async def solve_bytes(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        exe = self.resolve_executable(settings)
+        if not exe:
+            raise ValueError(
+                "ASTAP executable was not found. Install ASTAP or set the ASTAP path in Plate Solving Settings."
+            )
+        ext = os.path.splitext(filename)[1].lower()
+        with tempfile.TemporaryDirectory(prefix="skyobs_astap_up_") as tmpdir:
+            if ext in FITS_EXTS:
+                staged = os.path.join(tmpdir, f"upload{ext}")
+                with open(staged, "wb") as f:
+                    f.write(raw_bytes)
+                _, orig_w, orig_h, _, _ = await asyncio.to_thread(
+                    _prepare_image_for_solving, staged, None, filename, 256
+                )
+            else:
+                png_bytes, orig_w, orig_h, _, _ = await asyncio.to_thread(
+                    _prepare_image_for_solving, None, raw_bytes, filename, 0, "PNG"
+                )
+                staged = os.path.join(tmpdir, "upload.png")
+                with open(staged, "wb") as f:
+                    f.write(png_bytes)
+
+            ps_cfg = normalize_plate_solver_settings(dict(settings or {}))
+            merged_hints = self.build_ConsolidatedHints(
+                filename, orig_w, orig_h, settings, hints
+            )
+            return await asyncio.to_thread(
+                self._run_astap_sync,
+                exe,
+                staged,
+                orig_w,
+                orig_h,
+                merged_hints,
+                ps_cfg["timeout_sec"],
+            )
+
+
+class AstrometryNetSolver(PlateSolver):
+    """Blind online/LAN plate-solver using the nova.astrometry.net (or local ansvr) API."""
+
+    solver_id = "astrometry_net"
+
+    def get_status(self, settings: Optional[dict] = None) -> dict:
+        ps_cfg = normalize_plate_solver_settings(dict(settings or {}))
+        api_url = ps_cfg["astrometry_api_url"]
+        has_key = bool(ps_cfg["astrometry_api_key"])
+        is_local_ansvr = "127.0.0.1" in api_url or "localhost" in api_url
+        return {
+            "available": has_key or is_local_ansvr,
+            "has_api_key": has_key,
+            "api_url": api_url,
+        }
+
+    async def _solve_prepared_jpeg(
+        self,
+        jpeg_bytes: bytes,
+        orig_w: int,
+        orig_h: int,
+        scaled_w: int,
+        scaled_h: int,
+        settings: Optional[dict],
+        hints: Optional[dict],
+    ) -> dict:
+        ps_cfg = normalize_plate_solver_settings(dict(settings or {}))
+        base_url = validate_astrometry_api_url(
+            (hints or {}).get("astrometry_api_url") or ps_cfg["astrometry_api_url"]
+        )
+        api_key = str(
+            (hints or {}).get("astrometry_api_key") or ps_cfg["astrometry_api_key"] or ""
+        ).strip()
+
+        is_local = "127.0.0.1" in base_url or "localhost" in base_url
+        if not api_key:
+            if is_local:
+                api_key = "ansvr"
+            else:
+                raise ValueError(
+                    "Astrometry.net API key is not configured. Enter your free API key from "
+                    "nova.astrometry.net in My Sky Photos -> Plate Solving Settings."
+                )
+
+        timeout_sec = float(ps_cfg["timeout_sec"])
+        req_timeout = httpx.Timeout(connect=15.0, read=35.0, write=35.0, pool=15.0)
+
+        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=True) as client:
+            # 1. Authenticate session
+            login_resp = await client.post(
+                f"{base_url}/api/login",
+                data={"request-json": json.dumps({"apikey": api_key})},
+            )
+            if login_resp.status_code >= 400:
+                raise ValueError(
+                    f"Astrometry.net login failed (HTTP {login_resp.status_code})"
+                )
+            login_json = login_resp.json()
+            if login_json.get("status") != "success" or not login_json.get("session"):
+                err_msg = login_json.get("errormessage") or "Invalid API key"
+                raise ValueError(f"Astrometry.net authentication error: {err_msg}")
+            session_token = str(login_json["session"])
+
+            # 2. Upload downscaled JPEG for blind star-quad solving
+            upload_payload: Dict[str, object] = {
+                "session": session_token,
+                "allow_commercial_use": "n",
+                "allow_modifications": "n",
+                "publicly_visible": "n",
+                "crpix_center": True,
+                "downsample_factor": 2 if max(scaled_w, scaled_h) >= 1200 else 1,
+            }
+            if isinstance(hints, dict) and hints.get("use_coord_hint"):
+                ra_h = _parse_float(hints.get("ra"))
+                dec_h = _parse_float(hints.get("dec"))
+                if ra_h is not None and dec_h is not None:
+                    upload_payload["center_ra"] = _wrap_ra_deg(ra_h)
+                    upload_payload["center_dec"] = _clamp_dec_deg(dec_h)
+                    upload_payload["radius"] = max(
+                        2.0, min(180.0, _parse_float(hints.get("radius")) or 35.0)
+                    )
+
+            up_resp = await client.post(
+                f"{base_url}/api/upload",
+                data={"request-json": json.dumps(upload_payload)},
+                files={"file": ("sky_photo.jpg", jpeg_bytes, "image/jpeg")},
+            )
+            if up_resp.status_code >= 400:
+                raise ValueError(f"Astrometry.net upload failed (HTTP {up_resp.status_code})")
+            up_json = up_resp.json()
+            if up_json.get("status") != "success" or up_json.get("subid") is None:
+                err_msg = up_json.get("errormessage") or "Upload rejected"
+                raise ValueError(f"Astrometry.net upload error: {err_msg}")
+            sub_id = int(up_json["subid"])
+
+            # 3. Poll submission -> job_id -> job completion
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_sec
+            job_id: Optional[int] = None
+
+            while loop.time() < deadline:
+                await asyncio.sleep(2.0)
+                sub_resp = await client.get(f"{base_url}/api/submissions/{sub_id}")
+                if sub_resp.status_code >= 400:
+                    continue
+                sub_data = sub_resp.json()
+                jobs = sub_data.get("jobs") or []
+                valid_jobs = [int(j) for j in jobs if j is not None]
+                if valid_jobs:
+                    job_id = valid_jobs[0]
+                    break
+
+            if job_id is None:
+                raise ValueError(
+                    f"Astrometry.net queued submission #{sub_id} did not start within {int(timeout_sec)}s."
+                )
+
+            job_status = "solving"
+            while loop.time() < deadline:
+                job_resp = await client.get(f"{base_url}/api/jobs/{job_id}")
+                if job_resp.status_code < 400:
+                    jdata = job_resp.json()
+                    job_status = str(jdata.get("status") or "").lower()
+                    if job_status == "success":
+                        break
+                    if job_status in ("failure", "error"):
+                        raise ValueError(
+                            "Astrometry.net could not find a star-pattern match for this image. "
+                            "Use Align on Sky to place it visually."
+                        )
+                await asyncio.sleep(2.5)
+
+            if job_status != "success":
+                raise ValueError(
+                    f"Astrometry.net job #{job_id} timed out after {int(timeout_sec)}s."
+                )
+
+            # 4. Retrieve solved WCS header (or calibration JSON fallback)
+            wcs_resp = await client.get(f"{base_url}/wcs_file/{job_id}")
+            if wcs_resp.status_code == 200 and len(wcs_resp.content) >= 80:
+                parsed = SidecarWcsExtractor.parse_wcs_bytes(
+                    wcs_resp.content, orig_w, orig_h
+                )
+                if parsed is not None:
+                    parsed["meta_source"] = "astrometry_solved"
+                    parsed["is_plate_solved"] = True
+                    return parsed
+
+            cal_resp = await client.get(f"{base_url}/api/jobs/{job_id}/calibration")
+            if cal_resp.status_code == 200:
+                cal = cal_resp.json()
+                ra_c = _parse_float(cal.get("ra"))
+                dec_c = _parse_float(cal.get("dec"))
+                pixscale = _parse_float(cal.get("pixscale"))  # arcsec/px on uploaded JPEG
+                orient = _parse_float(cal.get("orientation")) or 0.0
+                parity_val = _parse_float(cal.get("parity")) or 1.0
+                if ra_c is not None and dec_c is not None and pixscale and pixscale > 0:
+                    deg_per_px_x = (pixscale / 3600.0) * (float(scaled_w) / float(orig_w))
+                    deg_per_px_y = (pixscale / 3600.0) * (float(scaled_h) / float(orig_h))
+                    fov_w = 2.0 * math.atan(0.5 * orig_w * deg_per_px_x * math.pi / 180.0) * (
+                        180.0 / math.pi
+                    )
+                    fov_h = 2.0 * math.atan(0.5 * orig_h * deg_per_px_y * math.pi / 180.0) * (
+                        180.0 / math.pi
+                    )
+                    return {
+                        "ra": round(_wrap_ra_deg(ra_c), 6),
+                        "dec": round(_clamp_dec_deg(dec_c), 6),
+                        "fov_w": round(fov_w, 5),
+                        "fov_h": round(fov_h, 5),
+                        "rotation_deg": round(orient % 360.0, 3),
+                        "flip_x": bool(parity_val < 0),
+                        "meta_source": "astrometry_solved",
+                        "is_plate_solved": True,
+                    }
+
+            raise ValueError("Astrometry.net solved the job, but calibration WCS could not be parsed.")
+
+    async def solve_file(
+        self,
+        filepath: str,
+        width_px: int = 0,
+        height_px: int = 0,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        if not os.path.isfile(filepath):
+            raise ValueError(f"Image file not found: {filepath}")
+        jpeg_bytes, orig_w, orig_h, sc_w, sc_h = await asyncio.to_thread(
+            _prepare_image_for_solving,
+            filepath,
+            None,
+            os.path.basename(filepath),
+            1600,
+            "JPEG",
+        )
+        return await self._solve_prepared_jpeg(
+            jpeg_bytes, orig_w, orig_h, sc_w, sc_h, settings, hints
+        )
+
+    async def solve_bytes(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        jpeg_bytes, orig_w, orig_h, sc_w, sc_h = await asyncio.to_thread(
+            _prepare_image_for_solving,
+            None,
+            raw_bytes,
+            filename,
+            1600,
+            "JPEG",
+        )
+        return await self._solve_prepared_jpeg(
+            jpeg_bytes, orig_w, orig_h, sc_w, sc_h, settings, hints
+        )
+
+
+class PlateSolverRegistry:
+    """Registry managing available PlateSolver implementations."""
+
+    def __init__(self):
+        self.astap = AstapCliSolver()
+        self.astrometry = AstrometryNetSolver()
+        self._solvers: Dict[str, PlateSolver] = {
+            self.astap.solver_id: self.astap,
+            self.astrometry.solver_id: self.astrometry,
+        }
+
+    def get_solver(self, solver_id: str) -> PlateSolver:
+        key = str(solver_id or "").strip().lower()
+        solver = self._solvers.get(key)
+        if solver is None:
+            raise ValueError(
+                f"Unknown plate solver '{solver_id}'. Choose 'astap' or 'astrometry_net'."
+            )
+        return solver
+
+    def get_all_status(self, settings: Optional[dict] = None) -> dict:
+        return {
+            "astap": self.astap.get_status(settings),
+            "astrometry_net": self.astrometry.get_status(settings),
+        }
+
+
+plate_solver_registry = PlateSolverRegistry()

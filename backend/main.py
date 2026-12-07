@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sys
 from typing import Optional
@@ -6,7 +7,7 @@ from typing import Optional
 import astropy.units as u
 import httpx
 from astropy.coordinates import SkyCoord
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -51,6 +52,11 @@ from .sky_atlas import (
 from .user_images_service import (
     open_native_folder_dialog,
     user_image_manager,
+)
+from .plate_solver import (
+    normalize_plate_solver_settings,
+    plate_solver_registry,
+    validate_astrometry_api_url,
 )
 from .models import (
     Camera,
@@ -856,6 +862,171 @@ async def serve_uploaded_user_sky_preview(preview_id: str):
     return FileResponse(
         filepath, headers={"Cache-Control": "public, max-age=3600"}
     )
+
+
+@app.get("/api/user-images/solver-status")
+def get_user_images_solver_status():
+    settings = load_settings()
+    ps_cfg = normalize_plate_solver_settings(settings)
+    status = plate_solver_registry.get_all_status(settings)
+    return JSONResponse(
+        content={
+            **status,
+            "config": {
+                "astap_path": ps_cfg["astap_path"],
+                "astrometry_api_url": ps_cfg["astrometry_api_url"],
+                "has_astrometry_api_key": bool(ps_cfg["astrometry_api_key"]),
+                "timeout_sec": ps_cfg["timeout_sec"],
+            },
+        }
+    )
+
+
+@app.post("/api/user-images/solver-settings")
+async def update_user_images_solver_settings(request: Request):
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid solver settings payload")
+
+    settings = load_settings()
+    ps_cfg = normalize_plate_solver_settings(settings)
+
+    if "astap_path" in data and data["astap_path"] is not None:
+        ps_cfg["astap_path"] = str(data["astap_path"]).strip()
+    if "astrometry_api_url" in data and data["astrometry_api_url"] is not None:
+        try:
+            ps_cfg["astrometry_api_url"] = validate_astrometry_api_url(
+                str(data["astrometry_api_url"])
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if "astrometry_api_key" in data and data["astrometry_api_key"] is not None:
+        ps_cfg["astrometry_api_key"] = str(data["astrometry_api_key"]).strip()
+    if "timeout_sec" in data and data["timeout_sec"] is not None:
+        try:
+            ps_cfg["timeout_sec"] = max(10, min(300, int(data["timeout_sec"])))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid timeout_sec") from exc
+
+    updated = merge_settings_update(settings, {"plate_solver": ps_cfg})
+    save_settings(updated)
+    status = plate_solver_registry.get_all_status(updated)
+    return JSONResponse(
+        content={
+            "status": "ok",
+            **status,
+            "config": {
+                "astap_path": ps_cfg["astap_path"],
+                "astrometry_api_url": ps_cfg["astrometry_api_url"],
+                "has_astrometry_api_key": bool(ps_cfg["astrometry_api_key"]),
+                "timeout_sec": ps_cfg["timeout_sec"],
+            },
+        }
+    )
+
+
+@app.post("/api/user-images/solve")
+async def solve_local_user_sky_image(request: Request):
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid solve request payload")
+
+    image_id = str(data.get("image_id") or "").strip()
+    solver_name = str(data.get("solver") or "astap").strip().lower()
+    hints = data.get("hints") if isinstance(data.get("hints"), dict) else {}
+
+    settings = load_settings()
+    folder = str(settings.get("user_images_folder") or "").strip()
+    if not folder:
+        raise HTTPException(status_code=400, detail="No user image folder configured")
+
+    info = user_image_manager.resolve_original_image_info(image_id, folder)
+    if info is None:
+        await asyncio.to_thread(user_image_manager.scan_folder, folder, settings, False)
+        info = user_image_manager.resolve_original_image_info(image_id, folder)
+    if info is None:
+        raise HTTPException(status_code=404, detail="Target user sky image not found")
+
+    try:
+        solver = plate_solver_registry.get_solver(solver_name)
+        solved = await solver.solve_file(
+            filepath=info["filepath"],
+            width_px=info["width_px"],
+            height_px=info["height_px"],
+            settings=settings,
+            hints=hints,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"Plate-solving error ({solver_name}) on {info['filename']}: {exc}")
+        raise HTTPException(
+            status_code=500, detail=f"Plate-solving failed: {exc}"
+        ) from exc
+
+    solved_tag = (
+        "astap_solved" if solver_name == "astap" else "astrometry_solved"
+    )
+    await asyncio.to_thread(
+        user_image_manager.save_override,
+        info["override_key"],
+        {
+            "ra": solved["ra"],
+            "dec": solved["dec"],
+            "fov_w": solved["fov_w"],
+            "fov_h": solved["fov_h"],
+            "rotation_deg": solved["rotation_deg"],
+            "flip_x": solved["flip_x"],
+            "solved_source": solved_tag,
+            "visible": True,
+        },
+    )
+    scan_res = await asyncio.to_thread(
+        user_image_manager.scan_folder, folder, settings, False
+    )
+    return JSONResponse(content={"status": "ok", "solved": solved, **scan_res})
+
+
+@app.post("/api/user-images/solve-upload")
+async def solve_uploaded_user_sky_image(
+    file: UploadFile = File(...),
+    solver: str = Form("astap"),
+    hints_json: str = Form("{}"),
+):
+    filename = os.path.basename(file.filename or "image.jpg")
+    max_bytes = 260 * 1024 * 1024
+    raw_bytes = await file.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=413, detail="Uploaded image exceeds 260 MB size limit"
+        )
+
+    hints = {}
+    if hints_json:
+        try:
+            parsed_h = json.loads(hints_json)
+            if isinstance(parsed_h, dict):
+                hints = parsed_h
+        except Exception:
+            hints = {}
+
+    settings = load_settings()
+    try:
+        solver_obj = plate_solver_registry.get_solver(solver)
+        solved = await solver_obj.solve_bytes(
+            filename=filename,
+            raw_bytes=raw_bytes,
+            settings=settings,
+            hints=hints,
+        )
+        return JSONResponse(content={"status": "ok", "solved": solved})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        print(f"Plate-solving upload error ({solver}) on {filename}: {exc}")
+        raise HTTPException(
+            status_code=500, detail=f"Plate-solving failed: {exc}"
+        ) from exc
 
 
 # --- N.I.N.A. Integration Endpoint ---

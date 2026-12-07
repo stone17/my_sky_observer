@@ -48,6 +48,12 @@ image_server:
   timeout: 120
   source: "dss2r"
 
+plate_solver:
+  astap_path: ""
+  astrometry_api_key: ""
+  astrometry_api_url: "https://nova.astrometry.net"
+  timeout_sec: 120
+
 client_settings:
   max_magnitude: 12.0
   min_size: 0.0

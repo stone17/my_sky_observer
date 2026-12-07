@@ -42,7 +42,8 @@ import {
     pickNativeUserImagesFolder,
     updateUserImageOverride,
     loadUserImagesFromBrowserFiles,
-    openUserImagesModal
+    openUserImagesModal,
+    startInteractivePhotoAlignment
 } from '../utils/userSkyImages.js';
 
 const props = defineProps({
@@ -168,6 +169,21 @@ const handleQuickLocateUserPhoto = (photo) => {
     showUserImages.value = true;
     const zoomFov = Math.max(1.2, Math.min(95.0, Math.max(photo.fov_w, photo.fov_h) * 2.8));
     locateInSkyView(photo.ra, photo.dec, photo.label || photo.filename, zoomFov);
+};
+
+const handleQuickAlignUserPhoto = (photo) => {
+    if (!photo) return;
+    const fallbackRa = Number.isFinite(Number(props.selectedObject?.ra))
+        ? Number(props.selectedObject.ra)
+        : 83.822;
+    const fallbackDec = Number.isFinite(Number(props.selectedObject?.dec))
+        ? Number(props.selectedObject.dec)
+        : -5.391;
+    startInteractivePhotoAlignment(photo, {
+        fallbackRa,
+        fallbackDec,
+        settings: props.settings
+    });
 };
 
 const setSkyFrameMode = (mode) => {
@@ -1653,6 +1669,14 @@ const activeFiltersCount = computed(() => {
                                 <span class="sky-ephem-name" :title="photo.filename">
                                     {{ photo.label || photo.filename }}
                                 </span>
+                                <button
+                                    type="button"
+                                    class="sky-ephem-mini-btn"
+                                    @click="handleQuickAlignUserPhoto(photo)"
+                                    title="Visually drag, rotate &amp; scale this photo on the Sky View"
+                                >
+                                    ✥
+                                </button>
                                 <button
                                     v-if="photo.mapped"
                                     type="button"

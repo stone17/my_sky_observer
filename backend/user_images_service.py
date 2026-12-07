@@ -1099,10 +1099,23 @@ class UserImageManager:
         if "label" in patch and isinstance(patch["label"], str):
             entry["label"] = patch["label"].strip()[:120]
         if patch.get("reset_manual"):
-            for k in ("ra", "dec", "fov_w", "fov_h", "rotation_deg", "flip_x", "manual"):
+            for k in (
+                "ra",
+                "dec",
+                "fov_w",
+                "fov_h",
+                "rotation_deg",
+                "flip_x",
+                "manual",
+                "solved_source",
+            ):
                 entry.pop(k, None)
+        elif patch.get("solved_source") in ("astap_solved", "astrometry_solved"):
+            entry["solved_source"] = str(patch["solved_source"])
+            entry.pop("manual", None)
         elif any(k in patch for k in ("ra", "dec", "fov_w", "fov_h", "rotation_deg", "flip_x")):
             entry["manual"] = True
+            entry.pop("solved_source", None)
 
         all_overrides[override_key] = entry
         parent = os.path.dirname(os.path.abspath(self.overrides_file))
@@ -1314,7 +1327,19 @@ class UserImageManager:
                         public_item[fk] = ov[fk]
                 if "flip_x" in ov:
                     public_item["flip_x"] = bool(ov["flip_x"])
-                if ov.get("manual"):
+                if ov.get("solved_source") in ("astap_solved", "astrometry_solved"):
+                    has_coords = (
+                        public_item.get("ra") is not None
+                        and public_item.get("dec") is not None
+                        and public_item.get("fov_w") is not None
+                        and public_item.get("fov_h") is not None
+                    )
+                    if has_coords:
+                        public_item["mapped"] = True
+                        public_item["meta_source"] = ov["solved_source"]
+                        public_item["is_plate_solved"] = True
+                        public_item["needs_review"] = False
+                elif ov.get("manual"):
                     has_coords = (
                         public_item.get("ra") is not None
                         and public_item.get("dec") is not None
@@ -1327,9 +1352,13 @@ class UserImageManager:
                         public_item["needs_review"] = False
 
             active_records[img_id] = {
+                "orig_path": fpath,
                 "serve_path": cached_rec["serve_path"],
                 "folder_abs": folder_abs,
                 "filename": fname,
+                "width_px": cached_rec.get("width_px", 0),
+                "height_px": cached_rec.get("height_px", 0),
+                "override_key": ov_key,
             }
             images_out.append(public_item)
 
@@ -1377,6 +1406,44 @@ class UserImageManager:
         if os.path.islink(serve_abs) or not os.path.isfile(serve_abs):
             return None
         return serve_abs
+
+    def resolve_original_image_info(
+        self, image_id: str, configured_folder: str
+    ) -> Optional[dict]:
+        """Strictly validate and return original disk file metadata for plate-solving."""
+        if not image_id or not re.match(r"^[a-f0-9]{16,32}$", image_id):
+            return None
+        rec = self._id_to_file_record.get(image_id)
+        if not rec:
+            return None
+
+        conf_clean = (configured_folder or "").strip()
+        if not conf_clean:
+            return None
+        conf_abs = os.path.normcase(os.path.abspath(os.path.expanduser(conf_clean)))
+        rec_folder = os.path.normcase(os.path.abspath(rec["folder_abs"]))
+        if conf_abs != rec_folder:
+            return None
+
+        orig_abs = os.path.abspath(rec.get("orig_path") or "")
+        try:
+            if (
+                os.path.normcase(os.path.commonpath([conf_abs, os.path.normcase(orig_abs)]))
+                != conf_abs
+            ):
+                return None
+        except ValueError:
+            return None
+
+        if os.path.islink(orig_abs) or not os.path.isfile(orig_abs):
+            return None
+        return {
+            "filepath": orig_abs,
+            "filename": rec["filename"],
+            "width_px": int(rec.get("width_px") or 0),
+            "height_px": int(rec.get("height_px") or 0),
+            "override_key": rec["override_key"],
+        }
 
     def convert_uploaded_astro_file(
         self, filename: str, raw_bytes: bytes, settings: Optional[dict] = None
