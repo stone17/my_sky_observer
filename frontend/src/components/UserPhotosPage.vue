@@ -40,6 +40,7 @@ import {
 import { locateInSkyView } from '../utils/skyViewOptions.js';
 import { computeSensorFov } from '../utils/fov.js';
 import { pushErrorToast } from '../utils/toast.js';
+import CollapsibleSection from './CollapsibleSection.vue';
 
 const props = defineProps({
     settings: { type: Object, default: () => ({}) },
@@ -53,6 +54,42 @@ const browserDirInputRef = ref(null);
 const editingId = ref(null);
 const targetSearchQuery = ref('');
 const showRemovedImages = ref(false);
+// Open/closed state of the page sections, remembered per browser (a convenience only).
+const SECTIONS_STORAGE_KEY = 'sky_observer_user_photos_sections_v1';
+const DEFAULT_OPEN_SECTIONS = { folder: true, solving: true, display: true, photos: true };
+const readOpenSections = () => {
+    try {
+        const saved = JSON.parse(window.localStorage?.getItem(SECTIONS_STORAGE_KEY) || '{}');
+        const merged = { ...DEFAULT_OPEN_SECTIONS };
+        for (const key of Object.keys(merged)) {
+            if (typeof saved[key] === 'boolean') merged[key] = saved[key];
+        }
+        return merged;
+    } catch (err) {
+        console.warn('Could not read saved Photos page sections:', err);
+        return { ...DEFAULT_OPEN_SECTIONS };
+    }
+};
+const openSections = ref(readOpenSections());
+watch(
+    openSections,
+    (next) => {
+        try {
+            window.localStorage?.setItem(SECTIONS_STORAGE_KEY, JSON.stringify(next));
+        } catch (err) {
+            console.warn('Could not save Photos page sections:', err);
+        }
+    },
+    { deep: true }
+);
+
+const activeFolderBasename = computed(() => {
+    const raw = String(userImagesFolder.value || '').trim();
+    if (!raw) return '';
+    const parts = raw.split(/[\\/]/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : raw;
+});
+
 // Which solver cards show their setup fields; solvers that are not ready open automatically.
 const expandedSolvers = ref({ astap: false, skyshot: false, astrometry_net: false });
 
@@ -295,6 +332,7 @@ const ensureSolverReady = (solverName) => {
     const card = solverCards.value.find((c) => c.key === solverName);
     if (card?.ready) return true;
     // Open that solver's setup and bring it into view so the fix is one click away.
+    openSections.value.solving = true;
     expandedSolvers.value = { ...expandedSolvers.value, [solverName]: true };
     nextTick(() => {
         pageRootRef.value
@@ -524,6 +562,16 @@ const handleRestorePhoto = (item) => {
 
 <template>
     <div ref="pageRootRef" class="uimg-page">
+        <!-- Master switch for the whole photo layer -->
+        <label class="show-photos-bar" :class="{ on: showUserImages }">
+            <input type="checkbox" class="show-photos-input" v-model="showUserImages" />
+            <span class="show-photos-switch" aria-hidden="true"></span>
+            <span class="show-photos-text">
+                <strong>Show my photos on Sky View</strong>
+                <span class="mini-lbl">{{ mappedUserSkyImages.length }} placed on the sky</span>
+            </span>
+        </label>
+
         <p class="uimg-intro">
             Map a folder of your astrophotography onto the Sky View. Photos with WCS / AVM / FITS / ASTAP data place
             themselves; plate-solve or ✥ align the rest.
@@ -540,8 +588,10 @@ const handleRestorePhoto = (item) => {
         />
 
         <!-- Folder Selection -->
-        <section class="uimg-panel">
-            <h4 class="uimg-section-title">📁 Photo Folder</h4>
+        <CollapsibleSection v-model:open="openSections.folder" title="📁 Photo Folder">
+            <template #badge>
+                <span class="section-badge" :title="userImagesFolder">{{ activeFolderBasename || 'None selected' }}</span>
+            </template>
             <div class="folder-actions-row">
                 <button
                     type="button"
@@ -605,16 +655,15 @@ const handleRestorePhoto = (item) => {
                 Supports <code>.jpg</code>, <code>.png</code>, <code>.webp</code>, <code>.tif/.tiff</code>, and <code>.fits/.fit</code>.
                 Reads embedded <strong>AVM / XMP</strong> (PixInsight, AstroBin), <strong>FITS WCS</strong> headers, and <strong>.wcs / ASTAP .ini</strong> sidecars.
             </div>
-        </section>
+        </CollapsibleSection>
 
-        <!-- Plate Solving Setup (always visible) -->
-        <section class="uimg-panel solver-section">
-            <div class="solver-section-head">
-                <h4 class="uimg-section-title">🎯 Plate Solving</h4>
+        <!-- Plate Solving Setup -->
+        <CollapsibleSection v-model:open="openSections.solving" title="🎯 Plate Solving">
+            <template #badge>
                 <span class="solver-ready-count" :class="{ ok: readySolverCount > 0 }">
                     {{ readySolverCount }} of {{ solverCards.length }} ready
                 </span>
-            </div>
+            </template>
             <p class="uimg-hint">
                 Solvers find the exact position, scale and rotation of photos without usable metadata.
                 Set up at least one, then use the solve buttons on each photo or "Solve Unmapped" below.
@@ -741,21 +790,19 @@ const handleRestorePhoto = (item) => {
                     </div>
                 </div>
             </div>
-        </section>
+        </CollapsibleSection>
 
         <!-- Sky View Display -->
-        <section class="uimg-panel">
-            <h4 class="uimg-section-title">🌌 Sky View Display</h4>
-            <div class="layer-bar">
-                <label class="inline-check">
-                    <input type="checkbox" v-model="showUserImages" />
-                    <span>Show on Sky View</span>
-                </label>
-                <label class="inline-check" :class="{ disabled: !showUserImages }">
-                    <input type="checkbox" v-model="showUserImageBorders" :disabled="!showUserImages" />
-                    <span>Frame borders &amp; labels</span>
-                </label>
-            </div>
+        <CollapsibleSection v-model:open="openSections.display" title="🌌 Display">
+            <template #badge>
+                <span class="section-badge">
+                    {{ userImagesBlendMode === 'screen' ? 'Screen' : 'Normal' }} · {{ Math.round(userImagesOpacity * 100) }}%
+                </span>
+            </template>
+            <label class="inline-check" :class="{ disabled: !showUserImages }">
+                <input type="checkbox" v-model="showUserImageBorders" :disabled="!showUserImages" />
+                <span>Frame borders &amp; labels</span>
+            </label>
             <div class="layer-bar" :class="{ disabled: !showUserImages }">
                 <div class="blend-group">
                     <span class="mini-lbl">Blend:</span>
@@ -796,15 +843,14 @@ const handleRestorePhoto = (item) => {
                     />
                 </div>
             </div>
-        </section>
+        </CollapsibleSection>
 
         <!-- Discovered Images List -->
-        <section class="uimg-panel uimg-list-section">
-            <div class="list-header-row">
-                <h4 class="uimg-section-title">🖼 Photos</h4>
-                <span class="list-count">
-                    {{ mappedUserSkyImages.length }} on Sky View · {{ activeUserImages.length }} total
-                </span>
+        <CollapsibleSection v-model:open="openSections.photos" title="🖼 Photos">
+            <template #badge>
+                <span class="section-badge">{{ mappedUserSkyImages.length }} placed · {{ activeUserImages.length }} total</span>
+            </template>
+            <div v-if="removedCount > 0 || unmappedCount > 0" class="list-header-row">
                 <label v-if="removedCount > 0" class="inline-check removed-toggle">
                     <input type="checkbox" v-model="showRemovedImages" />
                     <span>Show removed ({{ removedCount }})</span>
@@ -1074,7 +1120,7 @@ const handleRestorePhoto = (item) => {
                     </div>
                 </div>
             </div>
-        </section>
+        </CollapsibleSection>
     </div>
 </template>
 
@@ -1097,33 +1143,94 @@ const handleRestorePhoto = (item) => {
     line-height: 1.4;
 }
 
-/* Same heading style as the drawer's other section cards */
-.uimg-section-title {
+.show-photos-bar {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
     margin: 0;
-    font-size: 0.8rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: #9ca3af;
-    white-space: nowrap;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid #374151;
+    background: #1f2937;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
-/* Matches the left drawer's .section-card look */
-.uimg-panel {
-    background: #1f2937;
-    border: 1px solid #374151;
-    border-radius: 6px;
-    padding: 10px 12px;
+.show-photos-bar:hover {
+    border-color: #4b5563;
+}
+
+.show-photos-bar.on {
+    border-color: rgba(45, 212, 191, 0.5);
+    background: rgba(13, 148, 136, 0.16);
+}
+
+/* Visually hidden but still focusable/announced; the switch below draws it */
+.show-photos-input {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+}
+
+.show-photos-switch {
+    position: relative;
+    flex-shrink: 0;
+    width: 34px;
+    height: 18px;
+    border-radius: 999px;
+    background: #4b5563;
+    transition: background-color 0.15s ease;
+}
+
+.show-photos-switch::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #e5e7eb;
+    transition: transform 0.15s ease;
+}
+
+.show-photos-input:checked + .show-photos-switch {
+    background: #14b8a6;
+}
+
+.show-photos-input:checked + .show-photos-switch::after {
+    transform: translateX(16px);
+}
+
+.show-photos-input:focus-visible + .show-photos-switch {
+    outline: 2px solid #2dd4bf;
+    outline-offset: 2px;
+}
+
+.show-photos-text {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    gap: 1px;
+    font-size: 0.8rem;
+    color: #f3f4f6;
 }
 
-.uimg-panel:hover {
-    border-color: #4b5563;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+@media (prefers-reduced-motion: reduce) {
+    .show-photos-switch,
+    .show-photos-switch::after {
+        transition: none;
+    }
+}
+
+.section-badge {
+    font-size: 0.7rem;
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .folder-actions-row {
@@ -1278,12 +1385,6 @@ const handleRestorePhoto = (item) => {
     margin: 0;
 }
 
-.uimg-list-section {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
 .list-header-row {
     display: flex;
     flex-wrap: wrap;
@@ -1292,10 +1393,6 @@ const handleRestorePhoto = (item) => {
     gap: 6px;
 }
 
-.list-count {
-    font-size: 0.71rem;
-    color: #94a3b8;
-}
 
 .empty-note {
     padding: 14px;
@@ -1472,18 +1569,12 @@ const handleRestorePhoto = (item) => {
     cursor: wait;
 }
 
-.solver-section-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-}
-
 .solver-ready-count {
     font-size: 0.7rem;
     font-weight: 600;
     padding: 2px 7px;
     border-radius: 999px;
+    white-space: nowrap;
     background: rgba(245, 158, 11, 0.15);
     border: 1px solid rgba(245, 158, 11, 0.45);
     color: #fcd34d;
