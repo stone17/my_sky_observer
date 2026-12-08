@@ -433,7 +433,7 @@ def format_catalog_designation(cat: str, desig: str) -> Optional[str]:
     if cu == "ABELL":
         return f"Abell {d}"
     if cu == "PK":
-        return f"PK {re.sub(r'\\s+', '', d)}"
+        return "PK " + re.sub(r"\s+", "", d)
     if cu == "UGC":
         return f"UGC {d}"
     if cu == "SNR":
