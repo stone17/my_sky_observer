@@ -1,5 +1,6 @@
 import { ref, shallowRef, watch } from 'vue';
 import { makeTangentBasis } from './skyAtlas.js';
+import { forgetCachedImage } from './imageElementCache.js';
 import { DEG2RAD, RAD2DEG, wrapRaDeg } from './observingTime.js';
 import { computeSensorFov } from './fov.js';
 import { locateInSkyView } from './skyViewOptions.js';
@@ -146,6 +147,7 @@ const revokeActiveBlobUrls = () => {
     for (const url of activeBlobUrls) {
         try {
             URL.revokeObjectURL(url);
+            forgetCachedImage(url);
         } catch {
             // Ignore revoke errors
         }

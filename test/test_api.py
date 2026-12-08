@@ -195,11 +195,6 @@ def test_nina_framing_endpoint():
 # because the streaming endpoint uses asyncio.to_thread which can cause issues
 # with the TestClient's event loop management in some complex async scenarios.
 
-def run_server_for_test():
-    """Function to run the server for integration testing."""
-    import uvicorn
-    uvicorn.run("backend.main:app", host="127.0.0.1", port=8000, log_level="info")
-
 @pytest.mark.network
 @pytest.mark.asyncio
 async def test_stream_and_download():
@@ -238,10 +233,17 @@ async def test_stream_and_download():
         params = {
             "focal_length": 1200, "sensor_width": 17.5, "sensor_height": 13,
             "latitude": 40.7, "longitude": -74.0, "catalogs": "messier",
-            "sort_key": "size", "download_mode": "all",
+            "sort_key": "size",
         }
 
         async with httpx.AsyncClient(timeout=30) as http_client:
+            # Downloads are started explicitly; the SSE stream only reports progress.
+            start = await http_client.post(
+                f"http://127.0.0.1:{TEST_PORT}/api/downloads/start",
+                params=params,
+                json={"download_mode": "filtered", "target_names": ["M 45", "M 31"]},
+            )
+            assert start.status_code == 200
             async with http_client.stream("GET", f"http://127.0.0.1:{TEST_PORT}/api/stream-objects", params=params) as response:
                 assert response.status_code == 200
                 
@@ -1329,3 +1331,28 @@ def test_profile_names_with_special_characters_round_trip():
     assert name in client.get("/api/profiles").json()
     assert client.delete(path).status_code == 200
     assert name not in client.get("/api/profiles").json()
+
+
+def test_stream_get_never_starts_global_download_job():
+    """EventSource reconnects with download_mode=all must not (re)start downloads."""
+    from backend.stream_service import background_download_manager
+
+    with patch.object(background_download_manager, "start_job", new_callable=AsyncMock) as start_job:
+        params = (
+            "focal_length=400&sensor_width=23.5&sensor_height=15.6"
+            "&latitude=40.7&longitude=-74.0&catalogs=messier&sort_key=time"
+            "&download_mode=all"
+        )
+        with client.stream("GET", f"/api/stream-objects?{params}") as response:
+            assert response.status_code == 200
+            for _ in response.iter_lines():
+                pass
+        start_job.assert_not_called()
+
+
+def test_select_named_objects_preserves_order_and_ignores_unknown():
+    from backend.stream_service import _select_named_objects
+
+    objs = [{"id": "M 1", "name": "Crab"}, {"id": "M 31", "name": "Andromeda"}, {"id": "NGC 7000", "name": "N/A"}]
+    picked = _select_named_objects(objs, ["NGC 7000", "nope", "M 1", "M 1"])
+    assert [o["id"] for o in picked] == ["NGC 7000", "M 1"]

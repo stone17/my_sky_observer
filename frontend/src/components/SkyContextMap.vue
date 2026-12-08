@@ -63,6 +63,7 @@ import {
 } from '../utils/userPhotoMipCache.js';
 import ObservingDateConsole from './ObservingDateConsole.vue';
 import { pushKeyLayer } from '../utils/keyboardLayers.js';
+import { getCachedImage, onImageCacheChange } from '../utils/imageElementCache.js';
 
 const props = defineProps({
     object: { type: Object, default: null },
@@ -120,9 +121,8 @@ let preparedSky = null;
 let starGlowSprites = null;
 let mwCloudSprite = null;
 const gridGeometryCache = new Map(); // tierIndex -> { meridians, parallels }
-const textWidthCache = new Map();    // `${fontKey}|${text}` -> number
-const imageElementCache = new Map(); // url -> { img, status: 'loading' | 'ready' | 'error' }
-let inflightImageLoads = 0;
+const textWidthCache = new Map();    // `${fontKey}|${text}` -> number (bounded)
+const TEXT_WIDTH_CACHE_MAX = 4000;
 const MAX_CONCURRENT_INDIVIDUAL_LOADS = 6;
 
 // --- 48-PATCH SPHERICAL BOUNDING-CONE PARTITION (6 Dec bands x 8 RA sectors) ---
@@ -368,6 +368,7 @@ const getMeasuredTextWidth = (ctx, fontKey, text) => {
     const cached = textWidthCache.get(key);
     if (cached !== undefined) return cached;
     const w = ctx.measureText(text).width;
+    if (textWidthCache.size >= TEXT_WIDTH_CACHE_MAX) textWidthCache.clear();
     textWidthCache.set(key, w);
     return w;
 };
@@ -3220,33 +3221,9 @@ const fetchCachedSkyImages = async () => {
     }
 };
 
-const ensureImageLoaded = (url, allowQueue = true) => {
-    if (!url) return null;
-    const existing = imageElementCache.get(url);
-    if (existing) {
-        return existing.status === 'ready' ? existing.img : null;
-    }
-    if (!allowQueue || inflightImageLoads >= MAX_CONCURRENT_INDIVIDUAL_LOADS) {
-        return null;
-    }
-    const img = new Image();
-    img.decoding = 'async';
-    const record = { img, status: 'loading' };
-    imageElementCache.set(url, record);
-    inflightImageLoads++;
-    img.onload = () => {
-        inflightImageLoads = Math.max(0, inflightImageLoads - 1);
-        record.status = 'ready';
-        scheduleDraw();
-    };
-    img.onerror = () => {
-        inflightImageLoads = Math.max(0, inflightImageLoads - 1);
-        record.status = 'error';
-        scheduleDraw();
-    };
-    img.src = url;
-    return null;
-};
+const ensureImageLoaded = (url, allowQueue = true) =>
+    getCachedImage(url, allowQueue, MAX_CONCURRENT_INDIVIDUAL_LOADS);
+let releaseImageCacheListener = null;
 
 const isOffTarget = computed(() => {
     if (skyTargetPinned.value) return false;
@@ -5943,6 +5920,7 @@ watch(userImagesVersion, () => {
 });
 
 onMounted(async () => {
+    releaseImageCacheListener = onImageCacheChange(scheduleDraw);
     window.addEventListener('keydown', onShiftKeyDown);
     releaseKeyLayer = pushKeyLayer(onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -5995,6 +5973,8 @@ onUnmounted(() => {
     if (!suppressUnmountSync && isFovDetached.value) {
         emitSensorCenterIfChanged();
     }
+    if (releaseImageCacheListener) releaseImageCacheListener();
+    releaseImageCacheListener = null;
     window.removeEventListener('keydown', onShiftKeyDown);
     if (releaseKeyLayer) releaseKeyLayer();
     releaseKeyLayer = null;

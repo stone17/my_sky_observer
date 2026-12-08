@@ -922,6 +922,9 @@ def _select_named_objects(all_objects: List[dict], names: List[object]) -> List[
     return selected
 
 
+_DOWNLOAD_POOL_SIZE = 2
+
+
 class BackgroundDownloadManager:
     """Manages batch image downloads in background asyncio tasks decoupled from HTTP/SSE connections."""
 
@@ -1177,7 +1180,7 @@ class BackgroundDownloadManager:
         total_candidates: int,
         stop_event: asyncio.Event,
     ):
-        semaphore = asyncio.Semaphore(2)
+        semaphore = asyncio.Semaphore(_DOWNLOAD_POOL_SIZE)
         completed = 0
 
         async def worker(obj: dict):
@@ -1273,7 +1276,22 @@ class BackgroundDownloadManager:
                             }
                         )
 
-        self._worker_tasks = [asyncio.create_task(worker(o)) for o in to_download]
+        # Bounded worker pool pulling from a queue: a 13k-object "all" job no longer
+        # allocates one asyncio.Task per object up front.
+        work_queue: asyncio.Queue = asyncio.Queue()
+        for o in to_download:
+            work_queue.put_nowait(o)
+
+        async def pool_worker():
+            while not stop_event.is_set():
+                try:
+                    obj = work_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                await worker(obj)
+
+        pool_size = min(_DOWNLOAD_POOL_SIZE, len(to_download))
+        self._worker_tasks = [asyncio.create_task(pool_worker()) for _ in range(pool_size)]
         try:
             if self._worker_tasks:
                 await asyncio.gather(*self._worker_tasks, return_exceptions=True)
@@ -1458,7 +1476,6 @@ class StreamSession:
         return f"event: catalog_metadata\ndata: {json.dumps(metadata)}\n\n"
 
     def prioritize_top_objects(self):
-        mode = self.settings.get("download_mode", "selected")
         filtered_candidates, fav_names, filter_favs_only = _filter_objects_by_settings(
             self.all_objects, self.settings
         )
@@ -1479,9 +1496,10 @@ class StreamSession:
         else:
             self.top_objects = filtered_candidates[:500]
 
-        self.download_list = _select_download_list(
-            mode, self.all_objects, filtered_candidates, fav_names, filter_favs_only
-        )
+        # The GET SSE stream is read-only: it never starts/cancels the global batch job
+        # (EventSource auto-reconnects would otherwise restart it). Batch downloads are
+        # started explicitly via POST /api/downloads/start.
+        self.download_list = []
 
     def _build_batch_details_sync(self, download_ids: set, min_alt: float) -> Optional[dict]:
         if not self.top_objects:
@@ -1572,27 +1590,13 @@ class StreamSession:
     async def stream_downloads(self):
         sub_queue = background_download_manager.subscribe()
         try:
-            if self.download_list:
-                mode = self.settings.get("download_mode", "filtered")
-                status = await background_download_manager.start_job(
-                    download_list=self.download_list,
-                    fov_info=self.fov_info,
-                    mode=mode if mode in ("filtered", "all") else "filtered",
-                )
-                if status["total"] == 0:
-                    return
-                yield (
-                    f"event: download_progress\ndata: "
-                    f"{json.dumps({'current': 0, 'total': status['total'], 'succeeded': status.get('succeeded', 0), 'failed': status.get('failed', 0), 'already_cached': status['already_cached'], 'total_candidates': status['total_candidates'], 'active_targets': status.get('active_targets', []), 'image_fov': status.get('image_fov'), 'image_source': status.get('image_source')})}\n\n"
-                )
-            else:
-                if not background_download_manager.active:
-                    return
-                status = background_download_manager.get_status()
-                yield (
-                    f"event: download_progress\ndata: "
-                    f"{json.dumps({'current': status['current'], 'total': status['total'], 'succeeded': status.get('succeeded', 0), 'failed': status.get('failed', 0), 'already_cached': status['already_cached'], 'total_candidates': status['total_candidates'], 'active_targets': status.get('active_targets', []), 'last_error': status.get('last_error', ''), 'last_error_target': status.get('last_error_target', ''), 'image_fov': status.get('image_fov'), 'image_source': status.get('image_source')})}\n\n"
-                )
+            if not background_download_manager.active:
+                return
+            status = background_download_manager.get_status()
+            yield (
+                f"event: download_progress\ndata: "
+                f"{json.dumps({'current': status['current'], 'total': status['total'], 'succeeded': status.get('succeeded', 0), 'failed': status.get('failed', 0), 'already_cached': status['already_cached'], 'total_candidates': status['total_candidates'], 'active_targets': status.get('active_targets', []), 'last_error': status.get('last_error', ''), 'last_error_target': status.get('last_error_target', ''), 'image_fov': status.get('image_fov'), 'image_source': status.get('image_source')})}\n\n"
+            )
 
             while True:
                 if await self.request.is_disconnected():
