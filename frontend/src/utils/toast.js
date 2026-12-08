@@ -41,3 +41,20 @@ export const pushErrorToast = (message, title = 'Error') =>
 export const dismissToast = (id) => {
     activeToasts.value = activeToasts.value.filter((t) => t.id !== id);
 };
+
+/**
+ * Human-readable message for a failed fetch Response: FastAPI's `detail` when present
+ * (string or validation list), otherwise `fallback (HTTP status)`.
+ */
+export const describeHttpError = async (res, fallback = 'Request failed') => {
+    let detail = '';
+    try {
+        const body = await res.clone().json();
+        const d = body?.detail;
+        if (typeof d === 'string') detail = d;
+        else if (Array.isArray(d)) detail = d.map((x) => x?.msg || String(x)).join('; ');
+    } catch {
+        // Non-JSON error body
+    }
+    return detail || `${fallback} (HTTP ${res.status})`;
+};

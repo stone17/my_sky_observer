@@ -2,6 +2,7 @@
 // JPL Horizons ephemeris trajectories with O(log N) 3D spherical interpolation.
 
 import { ref, shallowRef, watch } from 'vue';
+import { pushErrorToast, describeHttpError } from './toast.js';
 import { DEG2RAD, RAD2DEG, wrapRaDeg } from './observingTime.js';
 
 const STORAGE_KEYS = {
@@ -295,13 +296,17 @@ export const updateEphemerisItem = async (id, patch) => {
     savedEphemerides.value = next;
     ephemeridesVersion.value++;
     try {
-        await fetch(`/api/ephemeris/${encodeURIComponent(id)}`, {
+        const res = await fetch(`/api/ephemeris/${encodeURIComponent(id)}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(patch)
         });
+        if (!res.ok) {
+            pushErrorToast(await describeHttpError(res, 'Saving ephemeris change failed'), 'Ephemeris');
+        }
     } catch (err) {
         console.warn('Failed to persist ephemeris update:', err);
+        pushErrorToast(`Saving ephemeris change failed: ${err?.message || err}`, 'Ephemeris');
     }
 };
 

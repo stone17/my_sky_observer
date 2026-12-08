@@ -2,7 +2,7 @@
 import { ref, onMounted, onUnmounted, watch, computed } from 'vue';
 import { computeSensorFov, computeDefaultImageFov } from '../utils/fov.js';
 import { getAstroNightDefaults } from '../utils/timeWindow.js';
-import { pushErrorToast } from '../utils/toast.js';
+import { pushErrorToast, describeHttpError } from '../utils/toast.js';
 import {
     getObjectTypeLabel,
     getObjectTypeIcon,
@@ -662,8 +662,13 @@ const searchCity = async () => {
         const res = await fetch(`/api/geocode?city=${encodeURIComponent(cityQuery.value)}`);
         if (res.ok) {
             cityResults.value = await res.json();
+        } else {
+            pushErrorToast(await describeHttpError(res, 'City search failed'), 'Location');
         }
-    } catch (e) { console.error(e); }
+    } catch (e) {
+        console.error(e);
+        pushErrorToast(`City search failed: ${e?.message || e}`, 'Location');
+    }
     finally { isSearchingCity.value = false; }
 };
 

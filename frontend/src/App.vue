@@ -8,6 +8,7 @@ import AltitudeGraph from './components/AltitudeGraph.vue';
 import EphemerisModal from './components/EphemerisModal.vue';
 import UserImagesModal from './components/UserImagesModal.vue';
 import ToastContainer from './components/ToastContainer.vue';
+import { pushErrorToast, describeHttpError } from './utils/toast.js';
 import { computeDefaultImageFov, computeSensorFov, normalizeImageFov } from './utils/fov.js';
 import {
     resolveEffectiveTimeWindow
@@ -1452,8 +1453,13 @@ const fetchSettings = async () => {
             } catch (e) { }
             normalizeTargetViewState(clientSettings.value);
             searchQuery.value = clientSettings.value.search_query || '';
+        } else {
+            pushErrorToast(await describeHttpError(res, 'Loading settings failed'), 'Settings');
         }
-    } catch (e) { console.error(e); }
+    } catch (e) {
+        console.error(e);
+        pushErrorToast(`Loading settings failed: ${e?.message || e}`, 'Settings');
+    }
 };
 
 const saveSettings = (newSettings = {}, immediate = false) => {
@@ -1488,8 +1494,14 @@ const saveSettings = (newSettings = {}, immediate = false) => {
             });
             if (res.ok) {
                 writeBackupToLocalStorage(toSend, false);
+            } else {
+                // Keep the local backup so the edit is not lost; report why the server refused it.
+                pushErrorToast(await describeHttpError(res, 'Saving settings failed'), 'Settings');
             }
-        } catch (e) { console.error(e); }
+        } catch (e) {
+            console.error(e);
+            pushErrorToast(`Saving settings failed: ${e?.message || e}`, 'Settings');
+        }
     };
 
     if (immediate || hasExplicitSettingsUpdate) {
