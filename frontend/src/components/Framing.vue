@@ -770,12 +770,21 @@ let rotTimeout = null;
 let isRestoringObjectState = false;
 
 const emitObjectPatch = (patch) => {
-    if (!props.object?.name || props.object?.is_custom || isRestoringObjectState) return;
+    if (isRestoringObjectState) return;
+    emitObjectPatchFor(props.object, patch);
+};
+
+// Persist a patch for an explicit target (async callers must not read props.object
+// after an await, because the selection may have changed meanwhile).
+const emitObjectPatchFor = (targetObj, patch) => {
+    if (!targetObj?.name || targetObj?.is_custom) return;
     emit('update-object-settings', {
-        name: props.object.name,
+        name: targetObj.name,
         patch
     });
 };
+
+let customImageAbort = null;
 
 const startRotate = (dir) => {
     stopRotate();
@@ -1269,6 +1278,15 @@ const updateImage = async (explicitRes = null) => {
     const coords = getCurrentCenterCoordinates();
     const effectiveReqRes = requestedRes || baseResolution.value;
 
+    // Capture the target BEFORE awaiting: the user may select another object while
+    // SkyView works (3-20 s). All post-await writes go to targetObj, never props.object.
+    const targetObj = props.object;
+    const isStillActive = () => props.object === targetObj;
+    if (customImageAbort) customImageAbort.abort();
+    const abortCtrl = new AbortController();
+    customImageAbort = abortCtrl;
+    const prevStatus = targetObj.status;
+
     props.object.status = 'downloading';
     props.object.downloading_resolution = effectiveReqRes;
     props.object.download_started_ms = Date.now();
@@ -1279,6 +1297,7 @@ const updateImage = async (explicitRes = null) => {
         const res = await fetch('/api/fetch-custom-image', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: abortCtrl.signal,
             body: JSON.stringify({
                 ra: coords.ra,
                 dec: coords.dec,
@@ -1294,24 +1313,27 @@ const updateImage = async (explicitRes = null) => {
             const uniqueUrl = `${data.url}?t=${new Date().getTime()}`;
             const savedRes = Number(data.resolution) || effectiveReqRes;
 
-            props.object.image_url = uniqueUrl;
-            props.object.center_ra = coords.ra;
-            props.object.center_dec = coords.dec;
-            props.object.custom_framed = true;
-            props.object.image_fov = data.image_fov || targetFov;
-            props.object.image_resolution = savedRes;
-            delete props.object.downloading_resolution;
-            delete props.object.download_started_ms;
-            delete props.object.error_message;
-            props.object.status = 'cached';
+            targetObj.image_url = uniqueUrl;
+            targetObj.center_ra = coords.ra;
+            targetObj.center_dec = coords.dec;
+            targetObj.custom_framed = true;
+            targetObj.image_fov = data.image_fov || targetFov;
+            targetObj.image_resolution = savedRes;
+            delete targetObj.downloading_resolution;
+            delete targetObj.download_started_ms;
+            delete targetObj.error_message;
+            targetObj.status = 'cached';
 
-            skyMapSensorOverride.value = null;
-            offsetX.value = 0;
-            offsetY.value = 0;
-            zoomLevel.value = 1.0;
+            // View-local state belongs to whatever is on screen now.
+            if (isStillActive()) {
+                skyMapSensorOverride.value = null;
+                offsetX.value = 0;
+                offsetY.value = 0;
+                zoomLevel.value = 1.0;
+            }
 
-            emitObjectPatch({
-                fov: props.object.image_fov,
+            emitObjectPatchFor(targetObj, {
+                fov: targetObj.image_fov,
                 is_manual_fov: true,
                 custom_framed: true,
                 center_ra: coords.ra,
@@ -1332,17 +1354,26 @@ const updateImage = async (explicitRes = null) => {
             } catch (_) {
                 // Ignore JSON parse error
             }
-            delete props.object.downloading_resolution;
-            delete props.object.download_started_ms;
-            props.object.error_message = errDetail;
-            props.object.status = 'error';
+            delete targetObj.downloading_resolution;
+            delete targetObj.download_started_ms;
+            targetObj.error_message = errDetail;
+            targetObj.status = 'error';
         }
     } catch (e) {
+        if (e?.name === 'AbortError') {
+            // Superseded by a newer request or component unmounted.
+            delete targetObj.downloading_resolution;
+            delete targetObj.download_started_ms;
+            if (targetObj.status === 'downloading') targetObj.status = prevStatus;
+            return;
+        }
         console.error(e);
-        delete props.object.downloading_resolution;
-        delete props.object.download_started_ms;
-        props.object.error_message = e?.message || 'Network error while requesting sky survey image.';
-        props.object.status = 'error';
+        delete targetObj.downloading_resolution;
+        delete targetObj.download_started_ms;
+        targetObj.error_message = e?.message || 'Network error while requesting sky survey image.';
+        targetObj.status = 'error';
+    } finally {
+        if (customImageAbort === abortCtrl) customImageAbort = null;
     }
 };
 
@@ -1396,6 +1427,7 @@ onMounted(() => {
     document.addEventListener('click', handleDocumentClick);
 });
 onUnmounted(() => {
+    if (customImageAbort) customImageAbort.abort();
     stopFetchElapsedTimer();
     if (resizeObserver) resizeObserver.disconnect();
     document.removeEventListener('click', handleDocumentClick);
