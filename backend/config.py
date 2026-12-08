@@ -99,7 +99,24 @@ def atomic_write_text(path: str, text: str) -> None:
         os.makedirs(parent_dir, exist_ok=True)
     tmp_file = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
-        with open(tmp_file, "w", encoding="utf-8") as f:
+        try:
+            f = open(tmp_file, "w", encoding="utf-8")
+        except PermissionError:
+            # The directory is not writable (e.g. a root-owned Docker volume) but the file
+            # itself may be; a non-atomic write beats losing the save entirely.
+            if not (os.path.isfile(target) and os.access(target, os.W_OK)):
+                raise
+            logger.warning(
+                "Directory %s is not writable; writing %s in place (non-atomic). "
+                "Fix the directory's ownership to restore atomic saves.",
+                parent_dir, target,
+            )
+            with open(target, "w", encoding="utf-8") as direct:
+                direct.write(text)
+                direct.flush()
+                os.fsync(direct.fileno())
+            return
+        with f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())

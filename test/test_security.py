@@ -163,3 +163,26 @@ def test_server_mode_blocks_skyshot_path_changes(server_mode, stored_solver_sett
 
     res = client.post("/api/settings", json={"plate_solver": {key: "/bin/sh"}})
     assert res.status_code == 403
+
+
+def test_atomic_write_falls_back_when_dir_not_writable(tmp_path, monkeypatch):
+    """A root-owned data dir with a writable file must not make saves fail."""
+    import builtins
+    from backend.config import atomic_write_text
+
+    target = tmp_path / "settings_user.yaml"
+    target.write_text("old", encoding="utf-8")
+    real_open = builtins.open
+
+    def fake_open(file, mode="r", *args, **kwargs):
+        if ".tmp." in str(file) and "w" in mode:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    atomic_write_text(str(target), "new")
+    assert target.read_text(encoding="utf-8") == "new"
+
+    missing = tmp_path / "missing.yaml"
+    with pytest.raises(PermissionError):
+        atomic_write_text(str(missing), "x")

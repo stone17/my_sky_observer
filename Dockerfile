@@ -67,7 +67,10 @@ ENV MSO_DATA_DIR=/app/data \
 RUN useradd --create-home --uid 10001 mso \
     && mkdir -p /app/data /app/image_cache /app/skyshot-index \
     && chown -R mso:mso /app/data /app/image_cache /app/skyshot-index
-USER mso
+# The entrypoint starts as root, repairs ownership of volumes created by older (root)
+# images, then drops to the mso user before starting the app.
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 EXPOSE 8000
 

@@ -9,9 +9,8 @@ services:
     volumes:
       # Named volumes to persist your downloaded images and ALL user data
       # (settings_user.yaml, favorites.yaml, ephemerides.json, user_sky_images.json).
-      # The container runs as uid 10001. Volumes created by older (root) images need
-      # a one-time ownership fix:
-      #   docker run --rm -v mysky_data:/d -v mysky_cache:/c alpine chown -R 10001:10001 /d /c
+      # The app runs as uid 10001. On startup the entrypoint fixes ownership of volumes
+      # created by older (root) images, so no manual chown is needed.
       - mysky_cache:/app/image_cache
       - mysky_data:/app/data
       # Optional index for the Skyshot offline plate solver (~840 MB installed). Download once:
