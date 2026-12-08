@@ -1,8 +1,10 @@
 """One-click download of the Skyshot plate-solving index from inside the app.
 
 Wraps Skyshot's own pinned, checksum-verifying downloader (``tools/fetch_data.py`` from
-the skyshot-solver checkout, or ``/opt/skyshot/tools`` in the Docker image) instead of
+the skyshot-solver checkout, ``/opt/skyshot/tools`` in the Docker image, or
+``vendor/skyshot/tools`` bundled into the desktop app by build_exe.py) instead of
 reimplementing it, and runs it as a background process so the UI can poll progress.
+The desktop app runs it with its own embedded Python (see embedded_python.py).
 
 The command it runs is fixed; no request field controls a path or argument. The
 destination is the configured Skyshot index folder, else MSO_SKYSHOT_INDEX (Docker
@@ -20,12 +22,14 @@ import time
 from collections import deque
 from typing import Optional
 
-from .config import IS_FROZEN, USER_DATA_DIR
+from .config import BUNDLED_TOOLS_DIR, IS_FROZEN, USER_DATA_DIR
+from .embedded_python import self_python_command
 
 PRESET = "full"
 DEFAULT_INDEX_ROOT = os.path.join(USER_DATA_DIR, "skyshot-index")
 CACHE_DIRNAME = ".download-cache"  # dot-dir: skipped by SkyshotCliSolver._find_index_dir
 DOCKER_TOOLS_DIR = "/opt/skyshot/tools"
+BUNDLED_SKYSHOT_DIR = os.path.join(BUNDLED_TOOLS_DIR, "skyshot")
 _RELEASE_DIR_RE = re.compile(r"^[0-9][0-9A-Za-z._-]{0,63}$")
 _ARCHIVE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 
@@ -42,8 +46,9 @@ def configured_index_root(settings: Optional[dict]) -> str:
 
 
 def find_fetch_script(settings: Optional[dict], skyshot_exe: Optional[str]) -> Optional[str]:
-    """Locate tools/fetch_data.py: env override, Docker image, or the skyshot-solver
-    checkout that the configured/detected executable lives in."""
+    """Locate tools/fetch_data.py: env override, Docker image, the skyshot-solver
+    checkout that the configured/detected executable lives in, or the copy bundled
+    into the desktop app."""
     candidates = []
     env_tools = os.environ.get("MSO_SKYSHOT_TOOLS", "").strip()
     if env_tools:
@@ -66,6 +71,7 @@ def find_fetch_script(settings: Optional[dict], skyshot_exe: Optional[str]) -> O
             if parent == cur:
                 break
             cur = parent
+    candidates.append(os.path.join(BUNDLED_SKYSHOT_DIR, "tools"))
 
     for tools_dir in candidates:
         script = os.path.join(tools_dir, "fetch_data.py")
@@ -107,16 +113,35 @@ def _preset_archives(release_path: str, preset: str = PRESET) -> list:
     return out
 
 
-def find_python() -> Optional[str]:
-    """fetch_data.py needs a Python 3.11+ interpreter. A packaged (frozen) app has no
-    usable sys.executable, so fall back to one on PATH."""
-    if not IS_FROZEN and sys.version_info >= (3, 11):
-        return sys.executable
+def python_command() -> Optional[list]:
+    """Command prefix that runs fetch_data.py, which needs Python 3.11+.
+
+    A packaged (frozen) app runs it with its own embedded interpreter (no Python needs
+    to be installed); a source checkout uses the interpreter it runs on. Only an older
+    interpreter falls back to a python on PATH."""
+    if sys.version_info >= (3, 11):
+        if IS_FROZEN:
+            return self_python_command()
+        return [sys.executable, "-E", "-s"]
     for name in ("python3", "python", "py"):
         found = shutil.which(name)
         if found:
-            return found
+            return [found, "-E", "-s"]
     return None
+
+
+def _child_env() -> Optional[dict]:
+    """A packaged app's Python may have no CA bundle of its own (python.org builds on
+    macOS); point urllib at certifi's, which the app bundles for httpx."""
+    if not IS_FROZEN or os.environ.get("SSL_CERT_FILE"):
+        return None
+    try:
+        import certifi
+    except ImportError:
+        return None
+    env = dict(os.environ)
+    env["SSL_CERT_FILE"] = certifi.where()
+    return env
 
 
 class SkyshotIndexDownloader:
@@ -164,7 +189,7 @@ class SkyshotIndexDownloader:
             )
         elif not release:
             reason = "Skyshot's pinned release catalogue (provenance/data-releases) is missing."
-        elif not find_python():
+        elif not python_command():
             reason = "A Python 3.11+ interpreter is needed to run Skyshot's downloader."
 
         size_bytes = 0
@@ -208,7 +233,7 @@ class SkyshotIndexDownloader:
         release = find_release(script)
         if not release:
             raise ValueError("Skyshot's pinned release catalogue was not found next to fetch_data.py.")
-        python = find_python()
+        python = python_command()
         if not python:
             raise ValueError("A Python 3.11+ interpreter is needed to run Skyshot's downloader.")
 
@@ -251,7 +276,7 @@ class SkyshotIndexDownloader:
                 os.remove(stale_lock)
 
             cmd = [
-                python, "-E", "-s", script,
+                *python, script,
                 "--release", release,
                 "--preset", PRESET,
                 "--cache", cache,
@@ -270,6 +295,7 @@ class SkyshotIndexDownloader:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                env=_child_env(),
                 **popen_kwargs,
             )
             self._state = "running"

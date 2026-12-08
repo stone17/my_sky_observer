@@ -58,6 +58,7 @@ from .user_images_service import (
     open_native_folder_dialog,
     user_image_manager,
 )
+from .astap_download import astap_downloader
 from .skyshot_index_download import skyshot_index_downloader
 from .plate_solver import (
     normalize_plate_solver_settings,
@@ -1032,6 +1033,44 @@ def cancel_skyshot_index_download():
     settings = load_settings()
     normalize_plate_solver_settings(settings)
     return JSONResponse(content=_skyshot_index_download_status(settings))
+
+
+def _astap_download_status(settings: dict) -> dict:
+    return astap_downloader.get_status(
+        plate_solver_registry.astap.resolve_executable(settings)
+    )
+
+
+@app.get("/api/user-images/astap")
+def get_astap_download_status():
+    settings = load_settings()
+    normalize_plate_solver_settings(settings)
+    return JSONResponse(content=_astap_download_status(settings))
+
+
+@app.post("/api/user-images/astap/download")
+def start_astap_download():
+    # Fixed, checksum-pinned SourceForge files unpacked into <user data dir>/astap;
+    # nothing in the request picks a URL or path, so this is allowed in server mode too.
+    settings = load_settings()
+    normalize_plate_solver_settings(settings)
+    try:
+        astap_downloader.start(plate_solver_registry.astap.resolve_executable(settings))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not start the ASTAP download: {exc}"
+        ) from exc
+    return JSONResponse(content=_astap_download_status(settings))
+
+
+@app.post("/api/user-images/astap/cancel")
+def cancel_astap_download():
+    astap_downloader.cancel()
+    settings = load_settings()
+    normalize_plate_solver_settings(settings)
+    return JSONResponse(content=_astap_download_status(settings))
 
 
 @app.post("/api/user-images/solve")

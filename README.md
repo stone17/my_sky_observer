@@ -48,7 +48,25 @@ uvicorn backend.main:app --reload
 - **Desktop Window:** `python run.py`
 - **Dev & Tests:** `cd frontend && npm run dev` · `pytest`
 
+### Plate Solving Your Own Photos
+
+**My Sky Photos → ⚙ Solver Settings** can install both offline solvers for you:
+
+- **⬇ Download ASTAP**: the ASTAP command-line solver and its D50 star database (~900 MB) from SourceForge. Each file is checked against a pinned SHA-256 and installed into the app's data folder. When ASTAP publishes a new build, the old pins stop matching and the download fails safely; refresh them with `python scripts/update_astap_pins.py` (add `--database` to re-pin D50 as well).
+- **⬇ Download Skyshot Index**: Skyshot's ~840 MB index. The Windows binary and Docker image already include the Skyshot solver itself.
+
+### Building the Desktop Executable
+
+```bash
+pip install -r requirements-desktop.txt pyinstaller
+python build_exe.py          # --console keeps a console window, --no-skyshot skips Skyshot
+```
+
+`build_exe.py` builds Skyshot from the same pinned commit as the Dockerfile and bundles it into the exe, so users need nothing extra. This step needs Rust ([rustup.rs](https://rustup.rs)) and Python 3.11.4 or newer. Without `cargo`, the exe is built without Skyshot and a warning is printed. The bundled Skyshot downloads its index using the exe's own Python, so users don't need Python installed.
+
 ## License
 
 - **Code:** [MIT License](LICENSE)
 - **Bundled Sky Atlas (`frontend/public/sky_atlas/`):** [CC BY-NC-SA 4.0](LICENSE-ASSETS.md) — Digitized Sky Survey (STScI / Caltech / UKST / AAO / NASA HEASARC *SkyView*).
+- **Skyshot solver bundled into the desktop build:** Apache-2.0 ([skyshot-solver](https://github.com/ashtree74/skyshot-solver)); its LICENSE, NOTICE and third-party notices ship alongside it. The Skyshot index data is for non-commercial use only.
+- **ASTAP:** not bundled; it is downloaded from its official SourceForge project when you choose to install it.

@@ -29,6 +29,8 @@ class ServerModeRestrictionError(PermissionError):
 # Resolved from this file so behaviour does not depend on the process CWD.
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IS_FROZEN = bool(getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"))
+# Third-party tools that build_exe.py bundles into the desktop app (e.g. vendor/skyshot).
+BUNDLED_TOOLS_DIR = os.path.join(APP_ROOT, "vendor")
 
 
 def _resolve_dir(env_var: str, default: str) -> str:

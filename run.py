@@ -1,5 +1,15 @@
 """Desktop wrapper: runs the FastAPI backend on a free loopback port and opens it in a
 pywebview window."""
+import sys
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    # The packaged app doubles as a Python interpreter for helper scripts (Skyshot's
+    # index downloader); hand over before the server and GUI modules are imported.
+    from backend.embedded_python import RUN_SCRIPT_FLAG, run_script
+
+    if sys.argv[1] == RUN_SCRIPT_FLAG:
+        sys.exit(run_script(sys.argv[2:]))
+
 import json
 import os
 import secrets

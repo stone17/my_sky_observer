@@ -19,7 +19,8 @@ from astropy.io import fits
 from PIL import Image
 
 from .config import SERVER_MODE, env_flag
-from .skyshot_index_download import DEFAULT_INDEX_ROOT
+from .astap_download import MANAGED_ASTAP_DIR, find_star_database_dir
+from .skyshot_index_download import BUNDLED_SKYSHOT_DIR, DEFAULT_INDEX_ROOT
 from .user_images_service import (
     FITS_EXTS,
     FilenameCatalogExtractor,
@@ -274,6 +275,12 @@ class AstapCliSolver(PlateSolver):
                     if os.path.isfile(cand):
                         return cand
 
+        # Installed by "Download ASTAP" in Plate Solving Settings (CLI + star database).
+        for bin_name in ("astap_cli.exe", "astap_cli"):
+            cand = os.path.join(MANAGED_ASTAP_DIR, bin_name)
+            if os.path.isfile(cand):
+                return cand
+
         for cmd in ("astap_cli", "astap"):
             found = shutil.which(cmd)
             if found and os.path.isfile(found):
@@ -319,9 +326,13 @@ class AstapCliSolver(PlateSolver):
 
     def get_status(self, settings: Optional[dict] = None) -> dict:
         exe = self.resolve_executable(settings)
+        db_dir = find_star_database_dir(exe) if exe else None
         return {
             "available": exe is not None,
             "executable": exe or "",
+            # Only known when the database sits next to the executable (the usual
+            # Windows / in-app layout); system installs may keep it elsewhere.
+            "database_path": db_dir or "",
         }
 
     @staticmethod
@@ -350,6 +361,10 @@ class AstapCliSolver(PlateSolver):
         hints: dict,
         timeout_sec: int,
     ) -> dict:
+        # ASTAP's built-in default database folder is platform specific (e.g.
+        # /opt/astap on Linux), so point it at a database found next to the executable.
+        db_dir = find_star_database_dir(exe_path)
+        db_args = ["-d", db_dir] if db_dir else []
         with tempfile.TemporaryDirectory(prefix="skyobs_astap_") as tmpdir:
             ext = os.path.splitext(input_filepath)[1].lower()
             staged_input = input_filepath
@@ -408,7 +423,7 @@ class AstapCliSolver(PlateSolver):
             last_warning = ""
             for idx, base_cmd in enumerate(attempts):
                 out_base = os.path.join(tmpdir, f"solve_{idx}")
-                cmd = [*base_cmd, "-o", out_base]
+                cmd = [*base_cmd, *db_args, "-o", out_base]
                 try:
                     subprocess.run(
                         cmd,
@@ -567,6 +582,12 @@ class SkyshotCliSolver(PlateSolver):
                         cand = os.path.join(expanded, sub, bin_name)
                         if os.path.isfile(cand):
                             return cand
+
+        # Built from the pinned commit and bundled into the desktop app by build_exe.py.
+        for bin_name in names:
+            cand = os.path.join(BUNDLED_SKYSHOT_DIR, bin_name)
+            if os.path.isfile(cand):
+                return cand
 
         found = shutil.which("skyshot")
         if found and os.path.isfile(found):

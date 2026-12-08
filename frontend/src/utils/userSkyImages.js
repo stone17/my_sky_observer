@@ -1088,64 +1088,91 @@ export const fetchPlateSolverStatus = async () => {
     return plateSolverStatus.value;
 };
 
-// --- SKYSHOT INDEX DOWNLOAD (runs Skyshot's own pinned fetch_data.py on the server) ---
+// --- IN-APP SOLVER DOWNLOADS (fixed, checksum-verified downloads run on the server) ---
 
-export const skyshotIndexStatus = ref(null);
-let skyshotIndexPollTimer = null;
+// Polls a background download's status while it runs and reports how it ended.
+const createSolverDownload = ({ endpoint, title, doneMessage, failedTitle }) => {
+    const status = ref(null);
+    let pollTimer = null;
 
-const scheduleSkyshotIndexPoll = () => {
-    if (skyshotIndexPollTimer) clearTimeout(skyshotIndexPollTimer);
-    skyshotIndexPollTimer = null;
-    if (skyshotIndexStatus.value?.state === 'running') {
-        skyshotIndexPollTimer = setTimeout(fetchSkyshotIndexStatus, 1500);
-    }
+    const schedulePoll = () => {
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = null;
+        if (status.value?.state === 'running') {
+            pollTimer = setTimeout(fetchStatus, 1500);
+        }
+    };
+
+    const fetchStatus = async () => {
+        const wasRunning = status.value?.state === 'running';
+        try {
+            const resp = await fetch(endpoint);
+            if (resp.ok) {
+                status.value = await resp.json();
+            }
+        } catch {
+            // Ignore background status probe errors
+        }
+        const st = status.value;
+        if (wasRunning && st && st.state !== 'running') {
+            if (st.state === 'done') {
+                pushToast(doneMessage, { title, type: 'info', autoCloseMs: 5000 });
+            } else if (st.state === 'error') {
+                pushErrorToast(st.message || `The ${title} download failed.`, failedTitle);
+            }
+            fetchPlateSolverStatus();
+        }
+        schedulePoll();
+        return st;
+    };
+
+    const postAction = async (action) => {
+        try {
+            const resp = await fetch(`${endpoint}/${action}`, { method: 'POST' });
+            const body = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                throw new Error(body.detail || `HTTP ${resp.status}`);
+            }
+            status.value = body;
+            schedulePoll();
+            return true;
+        } catch (err) {
+            pushErrorToast(err.message || `${title} request failed.`, title);
+            return false;
+        }
+    };
+
+    return {
+        status,
+        fetchStatus,
+        start: () => postAction('download'),
+        cancel: () => postAction('cancel')
+    };
 };
 
-export const fetchSkyshotIndexStatus = async () => {
-    const wasRunning = skyshotIndexStatus.value?.state === 'running';
-    try {
-        const resp = await fetch('/api/user-images/skyshot-index');
-        if (resp.ok) {
-            skyshotIndexStatus.value = await resp.json();
-        }
-    } catch {
-        // Ignore background status probe errors
-    }
-    const st = skyshotIndexStatus.value;
-    if (wasRunning && st && st.state !== 'running') {
-        if (st.state === 'done') {
-            pushToast('Skyshot index installed. Skyshot is ready to plate-solve.', {
-                title: 'Skyshot Index',
-                type: 'info',
-                autoCloseMs: 5000
-            });
-        } else if (st.state === 'error') {
-            pushErrorToast(st.message || 'The Skyshot index download failed.', 'Skyshot Index Download Failed');
-        }
-        fetchPlateSolverStatus();
-    }
-    scheduleSkyshotIndexPoll();
-    return st;
-};
+// Skyshot index: runs Skyshot's own pinned fetch_data.py on the server.
+const skyshotIndexDownload = createSolverDownload({
+    endpoint: '/api/user-images/skyshot-index',
+    title: 'Skyshot Index',
+    doneMessage: 'Skyshot index installed. Skyshot is ready to plate-solve.',
+    failedTitle: 'Skyshot Index Download Failed'
+});
+export const skyshotIndexStatus = skyshotIndexDownload.status;
+export const fetchSkyshotIndexStatus = skyshotIndexDownload.fetchStatus;
+export const startSkyshotIndexDownload = skyshotIndexDownload.start;
+export const cancelSkyshotIndexDownload = skyshotIndexDownload.cancel;
 
-const postSkyshotIndexAction = async (action) => {
-    try {
-        const resp = await fetch(`/api/user-images/skyshot-index/${action}`, { method: 'POST' });
-        const body = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-            throw new Error(body.detail || `HTTP ${resp.status}`);
-        }
-        skyshotIndexStatus.value = body;
-        scheduleSkyshotIndexPoll();
-        return true;
-    } catch (err) {
-        pushErrorToast(err.message || 'Skyshot index request failed.', 'Skyshot Index Download');
-        return false;
-    }
-};
-
-export const startSkyshotIndexDownload = () => postSkyshotIndexAction('download');
-export const cancelSkyshotIndexDownload = () => postSkyshotIndexAction('cancel');
+// ASTAP: command-line solver + D50 star database, pinned SourceForge downloads.
+const astapDownload = createSolverDownload({
+    endpoint: '/api/user-images/astap',
+    title: 'ASTAP',
+    doneMessage: 'ASTAP and its star database are installed. ASTAP is ready to plate-solve.',
+    failedTitle: 'ASTAP Download Failed'
+});
+export const astapDownloadStatus = astapDownload.status;
+export const fetchAstapDownloadStatus = astapDownload.fetchStatus;
+export const startAstapDownload = astapDownload.start;
+export const cancelAstapDownload = astapDownload.cancel;
 
 export const savePlateSolverSettings = async (patch) => {
     try {

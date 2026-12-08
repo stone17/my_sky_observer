@@ -29,7 +29,11 @@ import {
     skyshotIndexStatus,
     fetchSkyshotIndexStatus,
     startSkyshotIndexDownload,
-    cancelSkyshotIndexDownload
+    cancelSkyshotIndexDownload,
+    astapDownloadStatus,
+    fetchAstapDownloadStatus,
+    startAstapDownload,
+    cancelAstapDownload
 } from '../utils/userSkyImages.js';
 import { locateInSkyView } from '../utils/skyViewOptions.js';
 import { computeSensorFov } from '../utils/fov.js';
@@ -76,6 +80,7 @@ watch(
         if (open) {
             ensureUserImagesLoaded();
             fetchSkyshotIndexStatus();
+            fetchAstapDownloadStatus();
             folderInput.value =
                 userImagesSourceMode.value === 'local' ? userImagesFolder.value : '';
             const st = await fetchPlateSolverStatus();
@@ -137,13 +142,52 @@ const handleSaveSolverSettings = async () => {
         solverForm.value.astrometry_api_key = '';
     }
     fetchSkyshotIndexStatus();
+    fetchAstapDownloadStatus();
 };
 
 const formatMB = (bytes) => `${Math.round((Number(bytes) || 0) / 1e6)} MB`;
 
-const handleDownloadSkyshotIndex = () => {
-    startSkyshotIndexDownload();
-};
+// In-app downloads shown in Plate Solving Settings (ASTAP first: it is the default solver).
+const solverDownloads = computed(() => {
+    const rows = [];
+    const astap = astapDownloadStatus.value;
+    if (astap) {
+        rows.push({
+            key: 'astap',
+            status: astap,
+            title: `ASTAP (command-line solver + ${astap.database} star database)`,
+            description:
+                `Downloads ASTAP and its ${astap.database} star database (for fields of about 0.2°–6°) ` +
+                `from SourceForge into ${astap.dest} and verifies their checksums.`,
+            downloadingText: 'Downloading ASTAP…',
+            installingText: 'Unpacking ASTAP star database…',
+            installedText: '✓ ASTAP and star database installed',
+            installedDetail: plateSolverStatus.value?.astap?.executable || '',
+            buttonText: 'Download ASTAP',
+            start: startAstapDownload,
+            cancel: cancelAstapDownload
+        });
+    }
+    const skyshot = skyshotIndexStatus.value;
+    if (skyshot) {
+        rows.push({
+            key: 'skyshot',
+            status: skyshot,
+            title: 'Skyshot index (model)',
+            description:
+                `Downloads the pinned "${skyshot.preset}" index into ${skyshot.index_root} and verifies its checksums. ` +
+                'Index data is for non-commercial use (see LICENSE-DATA.txt in the bundle).',
+            downloadingText: 'Downloading Skyshot index…',
+            installingText: 'Verifying & installing Skyshot index…',
+            installedText: '✓ Skyshot index installed',
+            installedDetail: plateSolverStatus.value?.skyshot?.index_path || '',
+            buttonText: 'Download Skyshot Index',
+            start: startSkyshotIndexDownload,
+            cancel: cancelSkyshotIndexDownload
+        });
+    }
+    return rows;
+});
 
 const handleClearAstrometryKey = async () => {
     await savePlateSolverSettings({ astrometry_api_key: '' });
@@ -152,11 +196,11 @@ const handleClearAstrometryKey = async () => {
 
 const SOLVER_NOT_READY = {
     astap: [
-        'Local ASTAP was not auto-detected. Install ASTAP or set its executable path in Plate Solving Settings below.',
+        'Local ASTAP was not found. Use "Download ASTAP" in Plate Solving Settings below, or set the path to an existing ASTAP install.',
         'ASTAP Not Configured'
     ],
     skyshot: [
-        'Skyshot needs its executable and its index. Set the executable path and use "Download Skyshot Index" in Plate Solving Settings below.',
+        'Skyshot needs its executable and its index. Use "Download Skyshot Index" in Plate Solving Settings below (and set the executable path if Skyshot was not detected).',
         'Skyshot Not Configured'
     ],
     astrometry_net: [
@@ -665,71 +709,67 @@ onUnmounted(releaseKeyLayer);
                                     />
                                 </div>
                             </div>
-                            <div v-if="skyshotIndexStatus" class="skyshot-index-row">
-                                <template v-if="skyshotIndexStatus.state === 'running'">
-                                    <div class="skyshot-index-text">
+                            <div
+                                v-for="dl in solverDownloads"
+                                :key="dl.key"
+                                class="solver-dl-row"
+                            >
+                                <template v-if="dl.status.state === 'running'">
+                                    <div class="solver-dl-text">
                                         <strong>
-                                            {{ skyshotIndexStatus.phase === 'installing' ? 'Verifying & installing Skyshot index…' : 'Downloading Skyshot index…' }}
+                                            {{ dl.status.phase === 'installing' ? dl.installingText : dl.downloadingText }}
                                         </strong>
-                                        <span v-if="skyshotIndexStatus.phase !== 'installing'" class="mini-lbl">
-                                            {{ formatMB(skyshotIndexStatus.bytes_done) }} / {{ formatMB(skyshotIndexStatus.bytes_total) }}
-                                            ({{ Math.floor(skyshotIndexStatus.percent) }}%)
+                                        <span v-if="dl.status.phase !== 'installing'" class="mini-lbl">
+                                            {{ formatMB(dl.status.bytes_done) }} / {{ formatMB(dl.status.bytes_total) }}
+                                            ({{ Math.floor(dl.status.percent) }}%)
                                         </span>
                                     </div>
                                     <div
-                                        class="skyshot-progress"
+                                        class="solver-dl-progress"
                                         role="progressbar"
-                                        aria-label="Skyshot index download progress"
-                                        :aria-valuenow="Math.floor(skyshotIndexStatus.percent)"
+                                        :aria-label="`${dl.title} download progress`"
+                                        :aria-valuenow="Math.floor(dl.status.percent)"
                                         aria-valuemin="0"
                                         aria-valuemax="100"
                                     >
                                         <div
-                                            class="skyshot-progress-fill"
-                                            :class="{ indeterminate: skyshotIndexStatus.phase === 'installing' }"
-                                            :style="{ width: `${skyshotIndexStatus.phase === 'installing' ? 100 : skyshotIndexStatus.percent}%` }"
+                                            class="solver-dl-progress-fill"
+                                            :class="{ indeterminate: dl.status.phase === 'installing' }"
+                                            :style="{ width: `${dl.status.phase === 'installing' ? 100 : dl.status.percent}%` }"
                                         ></div>
                                     </div>
-                                    <button
-                                        type="button"
-                                        class="uimg-btn compact danger"
-                                        @click="cancelSkyshotIndexDownload"
-                                    >
+                                    <button type="button" class="uimg-btn compact danger" @click="dl.cancel">
                                         Cancel
                                     </button>
                                 </template>
-                                <template v-else-if="skyshotIndexStatus.installed">
-                                    <span class="skyshot-index-text">
-                                        <strong>✓ Skyshot index installed</strong>
-                                        <span v-if="plateSolverStatus.skyshot?.index_path" class="mini-lbl">{{ plateSolverStatus.skyshot.index_path }}</span>
+                                <template v-else-if="dl.status.installed">
+                                    <span class="solver-dl-text">
+                                        <strong>{{ dl.installedText }}</strong>
+                                        <span v-if="dl.installedDetail" class="mini-lbl">{{ dl.installedDetail }}</span>
                                     </span>
                                 </template>
                                 <template v-else>
-                                    <div class="skyshot-index-text">
-                                        <strong>Skyshot index (model)</strong>
-                                        <span v-if="skyshotIndexStatus.unavailable_reason" class="mini-lbl">
-                                            {{ skyshotIndexStatus.unavailable_reason }}
+                                    <div class="solver-dl-text">
+                                        <strong>{{ dl.title }}</strong>
+                                        <span v-if="dl.status.unavailable_reason" class="mini-lbl">
+                                            {{ dl.status.unavailable_reason }}
                                         </span>
-                                        <span v-else class="mini-lbl">
-                                            Downloads the pinned "{{ skyshotIndexStatus.preset }}" index into
-                                            {{ skyshotIndexStatus.index_root }} and verifies its checksums.
-                                            Index data is for non-commercial use (see LICENSE-DATA.txt in the bundle).
-                                        </span>
+                                        <span v-else class="mini-lbl">{{ dl.description }}</span>
                                         <span
-                                            v-if="skyshotIndexStatus.state === 'error' || skyshotIndexStatus.state === 'cancelled'"
+                                            v-if="dl.status.state === 'error' || dl.status.state === 'cancelled'"
                                             class="mini-lbl"
-                                            :class="{ 'error-note': skyshotIndexStatus.state === 'error' }"
+                                            :class="{ 'error-note': dl.status.state === 'error' }"
                                         >
-                                            {{ skyshotIndexStatus.message }}
+                                            {{ dl.status.message }}
                                         </span>
                                     </div>
                                     <button
                                         type="button"
                                         class="uimg-btn primary compact"
-                                        :disabled="!skyshotIndexStatus.can_download"
-                                        @click="handleDownloadSkyshotIndex"
+                                        :disabled="!dl.status.can_download"
+                                        @click="dl.start"
                                     >
-                                        ⬇ Download Skyshot Index<template v-if="skyshotIndexStatus.download_size_bytes"> ({{ formatMB(skyshotIndexStatus.download_size_bytes) }})</template>
+                                        ⬇ {{ dl.buttonText }}<template v-if="dl.status.download_size_bytes"> ({{ formatMB(dl.status.download_size_bytes) }})</template>
                                     </button>
                                 </template>
                             </div>
@@ -1534,7 +1574,7 @@ onUnmounted(releaseKeyLayer);
     margin-left: 4px;
 }
 
-.skyshot-index-row {
+.solver-dl-row {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -1546,7 +1586,7 @@ onUnmounted(releaseKeyLayer);
     background: rgba(2, 6, 23, 0.35);
 }
 
-.skyshot-index-text {
+.solver-dl-text {
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -1557,11 +1597,11 @@ onUnmounted(releaseKeyLayer);
     overflow-wrap: anywhere;
 }
 
-.skyshot-index-text .error-note {
+.solver-dl-text .error-note {
     color: #fca5a5;
 }
 
-.skyshot-progress {
+.solver-dl-progress {
     flex: 1 1 160px;
     height: 6px;
     border-radius: 999px;
@@ -1569,27 +1609,27 @@ onUnmounted(releaseKeyLayer);
     overflow: hidden;
 }
 
-.skyshot-progress-fill {
+.solver-dl-progress-fill {
     height: 100%;
     background: #2dd4bf;
     transition: width 0.4s ease;
 }
 
-.skyshot-progress-fill.indeterminate {
-    animation: skyshot-pulse 1.2s ease-in-out infinite;
+.solver-dl-progress-fill.indeterminate {
+    animation: solver-dl-pulse 1.2s ease-in-out infinite;
 }
 
-@keyframes skyshot-pulse {
+@keyframes solver-dl-pulse {
     50% {
         opacity: 0.4;
     }
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .skyshot-progress-fill {
+    .solver-dl-progress-fill {
         transition: none;
     }
-    .skyshot-progress-fill.indeterminate {
+    .solver-dl-progress-fill.indeterminate {
         animation: none;
     }
 }
