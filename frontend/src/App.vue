@@ -1,4 +1,5 @@
 <script setup>
+import { buildDsoFilterConfig, passesDsoFilters, valueAt } from './utils/targetFilters.js';
 import { ref, shallowRef, triggerRef, onMounted, onUnmounted, watch, computed } from 'vue';
 import LeftPanel from './components/LeftPanel.vue';
 import ObjectList from './components/ObjectList.vue';
@@ -9,7 +10,6 @@ import UserImagesModal from './components/UserImagesModal.vue';
 import ToastContainer from './components/ToastContainer.vue';
 import { computeDefaultImageFov, computeSensorFov, normalizeImageFov } from './utils/fov.js';
 import {
-    getAstroNightDefaults,
     resolveEffectiveTimeWindow
 } from './utils/timeWindow.js';
 import {
@@ -21,7 +21,8 @@ import {
     doesGraphMatchEvening,
     doesNightTimesMatchEvening,
     prepareCatalogTrigTable,
-    computeCatalogVisibilityHours
+    computeCatalogVisibilityHours,
+    computeCatalogNightPeakAltitude
 } from './utils/observingTime.js';
 import {
     requestEnterFrameMode,
@@ -1705,9 +1706,14 @@ const startBackgroundDownload = async (mode = 'filtered') => {
     };
     const params = buildStreamQueryParams(mode);
     try {
+        // Send the exact filtered list so the job matches the "N filtered" counter.
+        const body = mode === 'filtered'
+            ? { target_names: filteredObjectsList.value.map((o) => o.name) }
+            : {};
         const res = await fetch(`/api/downloads/start?${params.toString()}`, {
             method: 'POST',
-            keepalive: true
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
         });
         if (res.ok) {
             const data = await res.json();
@@ -1807,14 +1813,12 @@ const startStream = (mode = 'selected') => {
                 const eph = computeNightEphemerisForEvening(observingEvening.value, observerLocation.value);
                 if (eph) nightTimes.value = buildNightTimesFromEphemeris(eph);
             }
-            const defaults = getAstroNightDefaults(nightTimes.value || nt);
-            if (!clientSettings.value.time_window_start) {
-                clientSettings.value.time_window_start = defaults.start;
-            }
-            if (!clientSettings.value.time_window_end) {
-                clientSettings.value.time_window_end = defaults.end;
-            }
-        } catch (e) { }
+            // Empty time_window_start/end mean "follow tonight's astronomical twilight".
+            // Never write the computed clock times back: they would be persisted and
+            // stop tracking the season on later dates.
+        } catch (e) {
+            console.error('Failed to process night_times event:', e);
+        }
     });
 
     eventSource.addEventListener('catalog_metadata', (e) => {
@@ -2045,90 +2049,45 @@ const currentSetupHash = computed(() => {
     return '';
 });
 
+// Night-time peak altitude per catalog object for the selected observing date.
+const catalogNightPeakAlt = computed(() =>
+    computeCatalogNightPeakAltitude({
+        trigTable: catalogTrigTable.value,
+        evening: observingEvening.value,
+        observerLocation: observerLocation.value
+    })
+);
+
 const filteredObjectsList = computed(() => {
     const list = objects.value;
     const len = list.length;
     if (len === 0) return [];
 
-    const minAlt = settings.value?.min_altitude || 30;
-    const activeAlt = clientSettings.value?.filter_active_alt !== false;
-    const naAlt = clientSettings.value?.filter_na_alt !== false;
-
-    const minHrs = clientSettings.value?.min_hours || 0;
-    const minHoursAlt = clientSettings.value?.min_hours_altitude ?? minAlt;
-    const activeHrs = clientSettings.value?.filter_active_hours !== false;
-    const naHrs = clientSettings.value?.filter_na_hours !== false;
-
-    const tw = resolveEffectiveTimeWindow(clientSettings.value || {}, nightTimes.value);
-
-    const maxMag = clientSettings.value?.max_magnitude ?? 12;
-    const activeMag = clientSettings.value?.filter_active_mag !== false;
-    const naMag = clientSettings.value?.filter_na_mag !== false;
-
-    const minSize = clientSettings.value?.min_size || 0;
-    const activeSize = clientSettings.value?.filter_active_size !== false;
-    const naSize = clientSettings.value?.filter_na_size !== false;
-
-    const selectedTypes = clientSettings.value?.selected_types || [];
-    if (selectedTypes.includes('__NONE__')) return [];
-    const activeSet = selectedTypes.length > 0 ? new Set(selectedTypes) : null;
+    const cfg = buildDsoFilterConfig(settings.value, clientSettings.value);
+    if (cfg.rejectAllTypes) return [];
 
     const onlyFavs = Boolean(clientSettings.value?.filter_favorites_only);
     const favSet = onlyFavs ? new Set(clientSettings.value?.favorites || []) : null;
 
-    const visHoursArr = activeHrs
+    const tw = resolveEffectiveTimeWindow(clientSettings.value || {}, nightTimes.value);
+    const visHoursArr = cfg.activeHrs
         ? computeCatalogVisibilityHours({
               trigTable: catalogTrigTable.value,
               evening: observingEvening.value,
               observerLocation: observerLocation.value,
-              minAltitudeDeg: minHoursAlt,
+              minAltitudeDeg: cfg.minHoursAlt,
               timeWindow: tw
           })
         : null;
+    const peakArr = cfg.activeAlt ? catalogNightPeakAlt.value : null;
 
     const result = [];
     for (let i = 0; i < len; i++) {
         const o = list[i];
         if (favSet && !favSet.has(o.name)) continue;
-        if (activeSet && !activeSet.has(o.type)) continue;
-
-        if (activeHrs) {
-            const rawHrs = visHoursArr && i < visHoursArr.length ? visHoursArr[i] : o.hours_visible;
-            const isNaHrs = rawHrs === undefined || rawHrs === null || rawHrs < 0;
-            if (isNaHrs) {
-                if (!naHrs) continue;
-            } else if (minHrs > 0 && rawHrs < minHrs) {
-                continue;
-            }
-        }
-
-        if (activeAlt) {
-            const isNaAlt = o.max_altitude === undefined || o.max_altitude === null;
-            if (isNaAlt) {
-                if (!naAlt) continue;
-            } else if (minAlt > 0 && o.max_altitude < minAlt) {
-                continue;
-            }
-        }
-
-        if (activeMag) {
-            const isNaMag = o.mag === undefined || o.mag === null || o.mag >= 99;
-            if (isNaMag) {
-                if (!naMag) continue;
-            } else if (maxMag !== undefined && o.mag > maxMag) {
-                continue;
-            }
-        }
-
-        if (activeSize) {
-            const isNaSize = o.maj_ax === undefined || o.maj_ax === null || o.maj_ax === 0;
-            if (isNaSize) {
-                if (!naSize) continue;
-            } else if (minSize > 0 && o.maj_ax < minSize) {
-                continue;
-            }
-        }
-
+        const hrs = valueAt(visHoursArr, i, o.hours_visible);
+        const peak = valueAt(peakArr, i, undefined);
+        if (!passesDsoFilters(o, cfg, hrs, peak)) continue;
         result.push(o);
     }
     return result;

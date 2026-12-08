@@ -1114,6 +1114,7 @@ export const buildSolarSystemTargets = ({
             phase_fraction: b.phase_fraction ?? 1.0,
             phase_percent: b.phase_percent ?? 100.0,
             phase_name: b.phase_name || '',
+            is_waxing: b.is_waxing !== undefined ? Boolean(b.is_waxing) : true,
             elongation_deg: b.elongation_deg ?? 0,
             sun_ra: b.sun_ra,
             sun_dec: b.sun_dec

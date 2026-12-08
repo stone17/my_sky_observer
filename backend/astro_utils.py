@@ -217,7 +217,10 @@ class AstroCalculator:
         self, dec_array: np.ndarray, latitude: float
     ) -> np.ndarray:
         """
-        Vectorized calculation of max altitude for an array of declinations.
+        Vectorized meridian-transit altitude for an array of declinations.
+
+        NOTE: this is the 24 h culmination altitude and ignores RA and date. Use
+        batch_calculate_night_visibility() for the peak altitude during the night.
         """
         try:
             return np.maximum(0, 90 - np.abs(latitude - dec_array))
@@ -512,6 +515,39 @@ class AstroCalculator:
         except Exception:
             return None
 
+    def batch_calculate_night_visibility(
+        self,
+        ra_array: np.ndarray,
+        dec_array: np.ndarray,
+        altaz_frame: AltAz,
+        duration: float,
+        min_altitude: float,
+        time_mask: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Vectorized nightly visibility from one AltAz transform.
+        Returns (hours_above_min_altitude, peak_altitude_during_frame_deg).
+        """
+        ra_array = np.asarray(ra_array, dtype=float)
+        dec_array = np.asarray(dec_array, dtype=float)
+        try:
+            targets = SkyCoord(ra_array, dec_array, unit=(u.deg, u.deg))[:, np.newaxis]
+            altitudes = targets.transform_to(altaz_frame).alt.deg
+            num_times = altitudes.shape[1]
+            if num_times == 0:
+                zeros = np.zeros_like(ra_array)
+                return zeros, self.batch_get_max_altitude(dec_array, float(altaz_frame.location.lat.deg))
+
+            peak = np.round(np.max(altitudes, axis=1), 1)
+            above_mask = altitudes >= min_altitude
+            if time_mask is not None and len(time_mask) == num_times:
+                above_mask = above_mask & time_mask[np.newaxis, :]
+            hours = np.round((np.sum(above_mask, axis=1) / num_times) * duration, 1)
+            return hours, peak
+        except Exception as e:
+            print(f"Error in batch_calculate_night_visibility: {e}")
+            return np.zeros_like(ra_array), np.full_like(ra_array, np.nan)
+
     def batch_calculate_nightly_hours(
         self,
         ra_array: np.ndarray,
@@ -521,30 +557,27 @@ class AstroCalculator:
         min_altitude: float,
         time_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """
-        Vectorized calculation of nightly hours visible.
-        ra_array, dec_array: numpy arrays of float degrees.
-        """
-        try:
-            targets = SkyCoord(ra_array, dec_array, unit=(u.deg, u.deg))[:, np.newaxis]
-            target_altaz = targets.transform_to(altaz_frame)
-            altitudes = target_altaz.alt.deg
+        """Vectorized nightly hours visible (see batch_calculate_night_visibility)."""
+        hours, _ = self.batch_calculate_night_visibility(
+            ra_array, dec_array, altaz_frame, duration, min_altitude, time_mask
+        )
+        return hours
 
-            above_mask = altitudes >= min_altitude
-            if time_mask is not None and len(time_mask) == altitudes.shape[1]:
-                above_mask = above_mask & time_mask[np.newaxis, :]
-
-            count_above = np.sum(above_mask, axis=1)
-            num_times = altitudes.shape[1]
-            if num_times == 0:
-                return np.zeros_like(ra_array)
-
-            hours = (count_above / num_times) * duration
-            return np.round(hours, 1)
-
-        except Exception as e:
-            print(f"Error in batch_calculate_nightly_hours: {e}")
-            return np.zeros_like(ra_array)
+    def session_peak_altitude(
+        self, ra_deg: float, dec_deg: float, location: Location, start: Time, end: Time
+    ) -> float:
+        """Peak altitude of one target between start and end (e.g. tonight's session)."""
+        prepared = self.prepare_night_frame(location, start, end)
+        if prepared is None:
+            return float(self.batch_get_max_altitude(np.array([dec_deg]), location.latitude)[0])
+        frame, duration = prepared
+        _, peak = self.batch_calculate_night_visibility(
+            np.array([ra_deg]), np.array([dec_deg]), frame, duration, 90.0
+        )
+        value = float(peak[0])
+        if not np.isfinite(value):
+            return float(self.batch_get_max_altitude(np.array([dec_deg]), location.latitude)[0])
+        return value
 
     def calculate_time_above_altitude(
         self,

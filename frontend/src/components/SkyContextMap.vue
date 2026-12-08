@@ -2560,7 +2560,7 @@ const drawEphemerisTrails = (
     for (let eIdx = 0; eIdx < list.length; eIdx++) {
         const eph = list[eIdx];
         if (!eph || eph.visible === false) continue;
-        const pts = eph.points;
+        const pts = eph.preparedPoints || [];
         if (!pts || pts.length === 0) continue;
 
         const color = eph.color || '#2ed573';
@@ -2690,7 +2690,7 @@ const drawEphemerisTrails = (
                         interp.mag !== null && Number.isFinite(interp.mag)
                             ? ` (mag ${interp.mag.toFixed(1)})`
                             : '';
-                    const rangePart = interp.outOfRange ? ' [clamped]' : '';
+                    const rangePart = interp.inRange ? '' : ' [clamped]';
                     const ephLabel = `☄ ${objLabel}${magPart}${rangePart}`;
 
                     ctx.font = '600 11px system-ui, -apple-system, sans-serif';

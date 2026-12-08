@@ -4,9 +4,7 @@ import os
 import sys
 from typing import Optional
 
-import astropy.units as u
 import httpx
-from astropy.coordinates import SkyCoord
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -37,6 +35,7 @@ from .config import (
     save_settings,
     validate_nina_host,
 )
+from .coords import CoordinateParseError, parse_ra_dec
 from .data_manager import CatalogManager
 from .image_service import (
     download_image,
@@ -486,6 +485,8 @@ async def start_background_downloads(request: Request):
         settings["download_mode"] = str(body["download_mode"])
     elif "mode" in body:
         settings["download_mode"] = str(body["mode"])
+    if isinstance(body.get("target_names"), list):
+        settings["target_names"] = [str(n) for n in body["target_names"][:50000]]
     if "obs_date" in body and body.get("obs_date") and "obs_date" not in qp:
         settings["obs_date"] = str(body["obs_date"]).strip()
 
@@ -584,23 +585,22 @@ def purge_cache():
 
 @app.post("/api/fetch-custom-image")
 async def fetch_custom_image(req: FetchImageRequest):
-    if isinstance(req.ra, str):
-        try:
-            coords = SkyCoord(req.ra, req.dec, unit=(u.hourangle, u.deg))
-            req.ra = coords.ra.deg
-            req.dec = coords.dec.deg
-        except Exception:
-            pass
+    # RA and Dec are parsed independently: numeric values/strings are degrees,
+    # sexagesimal RA strings are hours. Bad input is a 400, not a 500.
+    try:
+        ra_deg, dec_deg = parse_ra_dec(req.ra, req.dec)
+    except CoordinateParseError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     effective_fov = max(float(req.fov), 0.25)
     setup_hash = get_custom_coord_hash(
-        req.ra, req.dec, effective_fov, req.resolution, req.source
+        ra_deg, dec_deg, effective_fov, req.resolution, req.source
     )
-    name = f"RADEC_{req.ra:.3f}_{req.dec:.3f}"
+    name = f"RADEC_{ra_deg:.3f}_{dec_deg:.3f}"
     try:
         url = await download_image(
-            req.ra,
-            req.dec,
+            ra_deg,
+            dec_deg,
             effective_fov,
             name,
             setup_hash,
@@ -610,8 +610,8 @@ async def fetch_custom_image(req: FetchImageRequest):
         )
         save_custom_image_meta(
             setup_hash=setup_hash,
-            ra=float(req.ra),
-            dec=float(req.dec),
+            ra=ra_deg,
+            dec=dec_deg,
             fov=effective_fov,
             resolution=req.resolution,
             source=req.source,
@@ -1088,17 +1088,15 @@ async def send_to_nina(request: NinaFramingRequest):
     rot_url = f"http://{nina_host}:1888/v2/api/framing/set-rotation"
 
     try:
-        if isinstance(request.ra, (float, int)) and isinstance(
-            request.dec, (float, int)
-        ):
-            coords = SkyCoord(request.ra, request.dec, unit=(u.deg, u.deg))
-        else:
-            coords = SkyCoord(request.ra, request.dec, unit=(u.hourangle, u.deg))
+        ra_deg, dec_deg = parse_ra_dec(request.ra, request.dec)
+    except CoordinateParseError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    try:
         async with httpx.AsyncClient() as client:
             resp_coord = await client.get(
                 coord_url,
-                params={"RAangle": coords.ra.deg, "DecAngle": coords.dec.deg},
+                params={"RAangle": ra_deg, "DecAngle": dec_deg},
                 timeout=2.0,
             )
             if resp_coord.status_code >= 400:

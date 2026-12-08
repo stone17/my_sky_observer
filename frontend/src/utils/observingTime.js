@@ -749,6 +749,70 @@ export const computeCatalogVisibilityHours = ({
     return hours;
 };
 
+let lastPeakCacheKey = '';
+let lastPeakAlt = null;
+
+/**
+ * Peak altitude (deg) each catalog object reaches DURING the selected observing night
+ * (sunset..sunrise window of `evening`), not its 24 h meridian-transit altitude.
+ * A summer target that culminates at noon in December gets its (low/negative)
+ * night-time maximum here, so it no longer sorts to the top of the list.
+ * Returns a Float32Array aligned with `trigTable` (NaN for invalid coordinates).
+ */
+export const computeCatalogNightPeakAltitude = ({ trigTable, evening, observerLocation }) => {
+    if (!trigTable || trigTable.length === 0 || !observerLocation || !evening) return null;
+    const lat = observerLocation.lat;
+    const lon = observerLocation.lon;
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+    const cacheKey = `${trigTable.id}:${evening.key}:${lat.toFixed(3)}:${lon.toFixed(3)}`;
+    if (cacheKey === lastPeakCacheKey && lastPeakAlt) return lastPeakAlt;
+
+    const ephem = computeNightEphemerisForEvening(evening.year, evening.month0, evening.day, lat, lon);
+    const n = trigTable.length;
+    const peak = new Float32Array(n).fill(NaN);
+    const { sinDec, cosDecCosRa, cosDecSinRa, valid } = trigTable;
+    const clampedLat = Math.max(-89.999, Math.min(89.999, lat));
+    const sinLat = Math.sin(clampedLat * DEG2RAD);
+    const cosLat = Math.cos(clampedLat * DEG2RAD);
+
+    const startMs = ephem?.startMs;
+    const endMs = ephem?.endMs;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        // No usable night (e.g. polar day): fall back to transit altitude.
+        for (let i = 0; i < n; i++) {
+            if (!valid[i]) continue;
+            const decDeg = Math.asin(Math.max(-1, Math.min(1, sinDec[i]))) * RAD2DEG;
+            peak[i] = 90 - Math.abs(clampedLat - decDeg);
+        }
+    } else {
+        const numSamples = 48;
+        const stepMs = (endMs - startMs) / (numSamples - 1);
+        const bx = new Float32Array(numSamples);
+        const by = new Float32Array(numSamples);
+        for (let k = 0; k < numSamples; k++) {
+            const lstRad = computeLstDeg(startMs + k * stepMs, lon) * DEG2RAD;
+            bx[k] = cosLat * Math.cos(lstRad);
+            by[k] = cosLat * Math.sin(lstRad);
+        }
+        for (let i = 0; i < n; i++) {
+            if (!valid[i]) continue;
+            const base = sinLat * sinDec[i];
+            const cx = cosDecCosRa[i];
+            const cy = cosDecSinRa[i];
+            let best = -1;
+            for (let k = 0; k < numSamples; k++) {
+                const v = base + cx * bx[k] + cy * by[k];
+                if (v > best) best = v;
+            }
+            peak[i] = Math.round(Math.asin(Math.max(-1, Math.min(1, best))) * RAD2DEG * 10) / 10;
+        }
+    }
+    lastPeakCacheKey = cacheKey;
+    lastPeakAlt = peak;
+    return peak;
+};
+
 let lastSparkBasisKey = '';
 let lastSparkBasis = null;
 const sparklinePathCache = new Map();

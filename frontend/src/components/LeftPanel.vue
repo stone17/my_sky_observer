@@ -331,11 +331,6 @@ watch(() => props.clientSettings, (newVal) => {
         if (localClientSettings.value.filter_active_size === undefined) localClientSettings.value.filter_active_size = true;
         if (localClientSettings.value.filter_na_size === undefined) localClientSettings.value.filter_na_size = true;
         if (localClientSettings.value.filter_active_time_window === undefined) localClientSettings.value.filter_active_time_window = false;
-        if (props.nightTimes?.twilight_periods) {
-            const defaults = getAstroNightDefaults(props.nightTimes);
-            if (!localClientSettings.value.time_window_start) localClientSettings.value.time_window_start = defaults.start;
-            if (!localClientSettings.value.time_window_end) localClientSettings.value.time_window_end = defaults.end;
-        }
         if (!localClientSettings.value.selected_types) localClientSettings.value.selected_types = [];
         if (!Array.isArray(localClientSettings.value.favorites)) localClientSettings.value.favorites = [];
         if (localClientSettings.value.filter_favorites_only === undefined) localClientSettings.value.filter_favorites_only = false;
@@ -438,17 +433,6 @@ const clearAllFavorites = () => {
     }
     emitClientSettings();
 };
-
-watch(() => props.nightTimes, (nt) => {
-    if (!nt?.twilight_periods) return;
-    const defaults = getAstroNightDefaults(nt);
-    if (!localClientSettings.value.time_window_start) {
-        localClientSettings.value.time_window_start = defaults.start;
-    }
-    if (!localClientSettings.value.time_window_end) {
-        localClientSettings.value.time_window_end = defaults.end;
-    }
-}, { deep: true });
 
 onMounted(() => {
     fetchProfiles();
@@ -707,21 +691,25 @@ const locationDisplay = computed(() => {
     return "Not set";
 });
 
+// Empty time_window_start / time_window_end mean "auto": follow the selected night's
+// astronomical twilight. Only explicit user edits store fixed clock times.
+const timeWindowDefaults = computed(() => getAstroNightDefaults(props.nightTimes));
+const isTimeWindowAuto = computed(
+    () => !localClientSettings.value.time_window_start && !localClientSettings.value.time_window_end
+);
+
 const onToggleTimeWindow = () => {
-    const defaults = getAstroNightDefaults(props.nightTimes);
-    if (!localClientSettings.value.time_window_start) {
-        localClientSettings.value.time_window_start = defaults.start;
-    }
-    if (!localClientSettings.value.time_window_end) {
-        localClientSettings.value.time_window_end = defaults.end;
-    }
+    emitClientSettings();
+};
+
+const setTimeWindowBound = (key, value) => {
+    localClientSettings.value[key] = String(value || '').trim();
     emitClientSettings();
 };
 
 const resetTimeWindowToAstroNight = () => {
-    const defaults = getAstroNightDefaults(props.nightTimes);
-    localClientSettings.value.time_window_start = defaults.start;
-    localClientSettings.value.time_window_end = defaults.end;
+    localClientSettings.value.time_window_start = '';
+    localClientSettings.value.time_window_end = '';
     emitClientSettings();
 };
 
@@ -1148,18 +1136,19 @@ const activeFiltersCount = computed(() => {
                                     type="button"
                                     class="text-btn"
                                     @click="resetTimeWindowToAstroNight"
-                                    title="Reset to Astronomical Night start and end"
+                                    :class="{ active: isTimeWindowAuto }"
+                                    :aria-pressed="isTimeWindowAuto"
+                                    title="Follow astronomical night automatically for every observing date"
                                 >
-                                    Astro Night
+                                    {{ isTimeWindowAuto ? 'Auto: Astro Night' : 'Astro Night' }}
                                 </button>
                             </div>
                             <div class="time-window-row">
                                 <input
                                     type="time"
-                                    v-model="localClientSettings.time_window_start"
+                                    :value="localClientSettings.time_window_start || timeWindowDefaults.start"
                                     :disabled="!localClientSettings.filter_active_time_window"
-                                    @input="emitClientSettings"
-                                    @change="emitClientSettings"
+                                    @change="setTimeWindowBound('time_window_start', $event.target.value)"
                                     class="time-input"
                                     aria-label="Start time"
                                     title="Window start time (local)"
@@ -1167,10 +1156,9 @@ const activeFiltersCount = computed(() => {
                                 <span class="time-window-sep">to</span>
                                 <input
                                     type="time"
-                                    v-model="localClientSettings.time_window_end"
+                                    :value="localClientSettings.time_window_end || timeWindowDefaults.end"
                                     :disabled="!localClientSettings.filter_active_time_window"
-                                    @input="emitClientSettings"
-                                    @change="emitClientSettings"
+                                    @change="setTimeWindowBound('time_window_end', $event.target.value)"
                                     class="time-input"
                                     aria-label="End time"
                                     title="Window end time (local)"

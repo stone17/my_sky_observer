@@ -270,7 +270,9 @@ def get_sorted_objects(
 
     df = raw_objects.copy()
     all_decs = pd.to_numeric(df["dec"], errors="coerce").fillna(0).values
-    df["max_altitude"] = calculator.batch_get_max_altitude(all_decs, location.latitude)
+    # Meridian-transit altitude (date independent) kept for reference only.
+    df["transit_altitude"] = calculator.batch_get_max_altitude(all_decs, location.latitude)
+    df["max_altitude"] = df["transit_altitude"]
 
     if altaz_frame is not None:
         all_ras = pd.to_numeric(df["ra"], errors="coerce").fillna(0).values
@@ -291,7 +293,7 @@ def get_sorted_objects(
                 tz_offset_minutes=tw_cfg["tz_offset"],
                 twilight_periods=twilight,
             )
-        df["hours_visible"] = calculator.batch_calculate_nightly_hours(
+        hours, night_peak = calculator.batch_calculate_night_visibility(
             all_ras,
             all_decs,
             altaz_frame,
@@ -299,6 +301,10 @@ def get_sorted_objects(
             min_hours_alt,
             time_mask=time_mask,
         )
+        df["hours_visible"] = hours
+        # max_altitude = highest altitude reached DURING the observing night, so a
+        # target that only culminates in daylight no longer ranks/filters as "high".
+        df["max_altitude"] = np.where(np.isfinite(night_peak), night_peak, df["transit_altitude"])
     else:
         df["hours_visible"] = 0.0
 
@@ -576,10 +582,9 @@ def _resolve_solar_system_object_sync(
         obj_type = "Planet"
         common = f"Solar System Planet · {dist_au:.2f} AU"
 
-    max_alt_arr = calculator.batch_get_max_altitude(
-        np.array([dec_val], dtype=float), location.latitude
+    peak_alt = calculator.session_peak_altitude(
+        ra_val, dec_val, location, session_start, session_end
     )
-    peak_alt = float(max_alt_arr[0]) if len(max_alt_arr) > 0 else 0.0
 
     obj = {
         "id": matched["name"],
@@ -660,10 +665,9 @@ def _resolve_single_object_sync(
     obj["ra"] = ra_val
     obj["dec"] = dec_val
 
-    max_alt_arr = calculator.batch_get_max_altitude(
-        np.array([dec_val], dtype=float), location.latitude
+    obj["transit_altitude"] = float(
+        calculator.batch_get_max_altitude(np.array([dec_val], dtype=float), location.latitude)[0]
     )
-    obj["max_altitude"] = float(max_alt_arr[0]) if len(max_alt_arr) > 0 else 0.0
 
     raw_mag = obj.get("mag")
     try:
@@ -698,6 +702,9 @@ def _resolve_single_object_sync(
     )
     session_mid = session_start + 0.5 * (session_end - session_start)
     twilight = calculator.get_twilight_periods(location, session_mid)
+    obj["max_altitude"] = calculator.session_peak_altitude(
+        ra_val, dec_val, location, session_start, session_end
+    )
     return obj, session_start, session_end, twilight
 
 
@@ -898,6 +905,23 @@ def _select_download_list(
     return []
 
 
+def _select_named_objects(all_objects: List[dict], names: List[object]) -> List[dict]:
+    """Pick catalog objects by id/name, preserving the requested order."""
+    by_key: Dict[str, dict] = {}
+    for obj in all_objects:
+        for key in (obj.get("id"), obj.get("name")):
+            k = str(key or "").strip()
+            if k and k != "N/A":
+                by_key.setdefault(k, obj)
+    selected, seen = [], set()
+    for raw in names:
+        obj = by_key.get(str(raw or "").strip())
+        if obj is not None and id(obj) not in seen:
+            seen.add(id(obj))
+            selected.append(obj)
+    return selected
+
+
 class BackgroundDownloadManager:
     """Manages batch image downloads in background asyncio tasks decoupled from HTTP/SSE connections."""
 
@@ -1041,12 +1065,18 @@ class BackgroundDownloadManager:
         all_objects = await asyncio.to_thread(
             get_sorted_objects, settings, location, telescope, camera
         )
-        filtered_candidates, fav_names, filter_favs_only = _filter_objects_by_settings(
-            all_objects, settings
-        )
-        download_list = _select_download_list(
-            mode, all_objects, filtered_candidates, fav_names, filter_favs_only
-        )
+        target_names = settings.get("target_names")
+        if mode == "filtered" and isinstance(target_names, list):
+            # The UI sends the exact list it shows as "N filtered", so the job always
+            # matches the counter (the UI evaluates per-date visibility client-side).
+            download_list = _select_named_objects(all_objects, target_names)
+        else:
+            filtered_candidates, fav_names, filter_favs_only = _filter_objects_by_settings(
+                all_objects, settings
+            )
+            download_list = _select_download_list(
+                mode, all_objects, filtered_candidates, fav_names, filter_favs_only
+            )
         return await self.start_job(
             download_list=download_list,
             fov_info=fov_info,

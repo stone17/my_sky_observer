@@ -12,11 +12,13 @@ import {
 import {
     parseObserverLocation,
     computeCatalogVisibilityHours,
+    computeCatalogNightPeakAltitude,
     buildSessionSparklineBasis,
     computeObjectSparklinePath,
     doesGraphMatchEvening
 } from '../utils/observingTime.js';
 import { computeDefaultImageFov, normalizeImageFov } from '../utils/fov.js';
+import { buildDsoFilterConfig, passesDsoFilters, valueAt } from '../utils/targetFilters.js';
 import {
     skyAtlasReady,
     skyAtlasVersion,
@@ -95,7 +97,7 @@ const getStatusTooltip = (item) => {
         return item.error_message ? `Download failed: ${item.error_message}` : 'Survey download failed';
     }
     if (item.status === 'downloading') {
-        const active = activeDownloadTargets.value.find((t) => t.id === item.name);
+        const active = activeDownloadTargets.value.find((t) => t.name === item.name);
         if (active) {
             return `Downloading (${Math.round(Number(active.elapsed_s) || 0)}s) — ${active.detail || 'Fetching from SkyView'}`;
         }
@@ -324,17 +326,36 @@ const effectiveTimeWindow = computed(() =>
     resolveEffectiveTimeWindow(localClientSettings.value, props.nightTimes)
 );
 
+const dsoFilterConfig = computed(() =>
+    buildDsoFilterConfig(localSettings.value, localClientSettings.value)
+);
+
 const visibilityHoursArr = computed(() => {
-    const minAlt = localSettings.value.min_altitude || 30;
-    const minHoursAlt = localClientSettings.value.min_hours_altitude ?? minAlt;
     return computeCatalogVisibilityHours({
         trigTable: props.catalogTrigTable,
         evening: props.observingEvening,
         observerLocation: observerLocation.value,
-        minAltitudeDeg: minHoursAlt,
+        minAltitudeDeg: dsoFilterConfig.value.minHoursAlt,
         timeWindow: effectiveTimeWindow.value
     });
 });
+
+// Peak altitude during the selected night (not the 24 h transit altitude).
+const nightPeakAltArr = computed(() =>
+    computeCatalogNightPeakAltitude({
+        trigTable: props.catalogTrigTable,
+        evening: props.observingEvening,
+        observerLocation: observerLocation.value
+    })
+);
+
+const getItemPeakAltitude = (item) => {
+    if (!item) return 0;
+    if (item.is_solar_system) return item.max_altitude ?? 0;
+    const idx = catalogIndexByName.value.get(item.name);
+    const v = valueAt(nightPeakAltArr.value, idx, undefined);
+    return Number.isFinite(v) ? v : (item.max_altitude ?? 0);
+};
 
 const getItemHours = (item) => {
     if (!item) return 0;
@@ -358,26 +379,8 @@ const filteredState = computed(() => {
     const solarList = props.solarObjects || [];
     const mode = activeViewMode.value;
 
-    const minAlt = localSettings.value.min_altitude || 30;
-    const activeAlt = localClientSettings.value.filter_active_alt !== false;
-    const naAlt = localClientSettings.value.filter_na_alt !== false;
-
-    const minHrs = localClientSettings.value.min_hours || 0;
-    const activeHrs = localClientSettings.value.filter_active_hours !== false;
-    const naHrs = localClientSettings.value.filter_na_hours !== false;
-
-    const maxMag = localClientSettings.value.max_magnitude ?? 12;
-    const activeMag = localClientSettings.value.filter_active_mag !== false;
-    const naMag = localClientSettings.value.filter_na_mag !== false;
-
-    const minSize = localClientSettings.value.min_size || 0;
-    const activeSize = localClientSettings.value.filter_active_size !== false;
-    const naSize = localClientSettings.value.filter_na_size !== false;
-
-    const selectedTypes = localClientSettings.value.selected_types || [];
-    const rejectAllTypes = selectedTypes.includes('__NONE__');
-    const selectedTypeSet =
-        !rejectAllTypes && selectedTypes.length > 0 ? new Set(selectedTypes) : null;
+    const cfg = dsoFilterConfig.value;
+    const minAlt = cfg.minAlt;
 
     const solarCategories = Array.isArray(localClientSettings.value.solar_categories)
         ? new Set(localClientSettings.value.solar_categories)
@@ -393,6 +396,7 @@ const filteredState = computed(() => {
     const pinnedName = props.pinnedId || '';
 
     const visHours = visibilityHoursArr.value;
+    const peakArr = nightPeakAltArr.value;
     const searchMatches = new Set();
     const result = [];
     const resultHours = sortKey === 'hours_above' ? new Map() : null;
@@ -426,7 +430,7 @@ const filteredState = computed(() => {
                     const cat = s.solar_category || 'planets';
                     if (!solarCategories.has(cat)) continue;
                 }
-                if (solarFilterAlt && minAlt > 0 && (s.max_altitude ?? 0) < minAlt) {
+                if (solarFilterAlt && (s.max_altitude ?? 0) < minAlt) {
                     continue;
                 }
             }
@@ -448,49 +452,14 @@ const filteredState = computed(() => {
 
             const isMatch = checkSearchMatch(o);
 
-            const rawHrs = visHours && i < visHours.length ? visHours[i] : o.hours_visible;
+            const rawHrs = valueAt(visHours, i, o.hours_visible);
             const isNaHrs = rawHrs === undefined || rawHrs === null || rawHrs < 0;
             const effectiveHrs = isNaHrs ? 0 : rawHrs;
 
-            // If it's not a search match or Sky-Map-pinned target, apply normal filters.
+            // Search matches and the Sky-Map-pinned target are always shown; everything
+            // else goes through the same rules App.vue uses for the download list.
             if (!isMatch && !isPinned) {
-                if (rejectAllTypes) continue;
-                if (selectedTypeSet && !selectedTypeSet.has(o.type)) continue;
-
-                if (activeHrs) {
-                    if (isNaHrs) {
-                        if (!naHrs) continue;
-                    } else if (minHrs > 0 && effectiveHrs < minHrs) {
-                        continue;
-                    }
-                }
-
-                if (activeAlt) {
-                    const isNaAlt = o.max_altitude === undefined || o.max_altitude === null;
-                    if (isNaAlt) {
-                        if (!naAlt) continue;
-                    } else if (minAlt > 0 && o.max_altitude < minAlt) {
-                        continue;
-                    }
-                }
-
-                if (activeMag) {
-                    const isNaMag = o.mag === undefined || o.mag === null || o.mag >= 99;
-                    if (isNaMag) {
-                        if (!naMag) continue;
-                    } else if (maxMag !== undefined && o.mag > maxMag) {
-                        continue;
-                    }
-                }
-
-                if (activeSize) {
-                    const isNaSize = o.maj_ax === undefined || o.maj_ax === null || o.maj_ax === 0;
-                    if (isNaSize) {
-                        if (!naSize) continue;
-                    } else if (minSize > 0 && o.maj_ax < minSize) {
-                        continue;
-                    }
-                }
+                if (!passesDsoFilters(o, cfg, rawHrs, valueAt(peakArr, i, undefined))) continue;
             }
 
             if (resultHours) {
@@ -534,8 +503,8 @@ const filteredState = computed(() => {
         let valA, valB, dir = -1;
 
         if (sortKey === 'time' || sortKey === 'altitude') {
-            valA = a.max_altitude || 0;
-            valB = b.max_altitude || 0;
+            valA = getItemPeakAltitude(a);
+            valB = getItemPeakAltitude(b);
         } else if (sortKey === 'hours_above') {
             valA = resultHours ? (resultHours.get(a.name) || 0) : 0;
             valB = resultHours ? (resultHours.get(b.name) || 0) : 0;
@@ -1168,7 +1137,7 @@ onUnmounted(() => {
                         <span class="list-dl-spinner" aria-hidden="true"></span>
                         <span class="list-dl-text">
                             <template v-if="activeDownloadTargets.length > 0">
-                                <strong>{{ activeDownloadTargets.map((t) => `${t.id} (${Math.round(Number(t.elapsed_s) || 0)}s)`).join(', ') }}</strong>
+                                <strong>{{ activeDownloadTargets.map((t) => `${t.name} (${Math.round(Number(t.elapsed_s) || 0)}s)`).join(', ') }}</strong>
                                 <span v-if="activeDownloadTargets[0]?.detail" class="list-dl-sub"> · {{ activeDownloadTargets[0].detail }}</span>
                             </template>
                             <template v-else>
