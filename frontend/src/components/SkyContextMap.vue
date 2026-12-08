@@ -44,6 +44,7 @@ import {
     userImagesBlendMode,
     showUserImageBorders,
     mappedUserSkyImages,
+    userSkyImages,
     userImagesVersion,
     ensureUserImagesLoaded,
     openUserImagesModal,
@@ -55,6 +56,11 @@ import {
     commitInteractivePhotoAlignment,
     cancelInteractivePhotoAlignment
 } from '../utils/userSkyImages.js';
+import {
+    beginUserPhotoFrame,
+    getUserPhotoDrawable,
+    pruneUserPhotoCache
+} from '../utils/userPhotoMipCache.js';
 import ObservingDateConsole from './ObservingDateConsole.vue';
 
 const props = defineProps({
@@ -3706,7 +3712,7 @@ const drawSkyCanvas = () => {
         const spanPx = Math.max(Math.hypot(ux, uy), Math.hypot(vx, vy));
 
         if (spanPx >= 2.0) {
-            const loadedImg = ensureImageLoaded(uImg.url, true);
+            const loadedImg = getUserPhotoDrawable(uImg.url, spanPx * dpr, scheduleDraw);
             if (loadedImg) {
                 ctx.setTransform(dpr * ux, dpr * uy, dpr * vx, dpr * vy, dpr * cx, dpr * cy);
                 if (isScreenBlend) {
@@ -3777,6 +3783,7 @@ const drawSkyCanvas = () => {
         const userImgs = mappedUserSkyImages.value;
         const hasStatic = showUserImages.value && Array.isArray(userImgs) && userImgs.length > 0;
         if (!hasStatic && !activeAlignGeom) return;
+        beginUserPhotoFrame();
 
         if (hasStatic) {
             for (let i = 0; i < userImgs.length; i++) {
@@ -5924,6 +5931,7 @@ watch(skyAtlasVersion, () => {
 });
 
 watch(userImagesVersion, () => {
+    pruneUserPhotoCache(userSkyImages.value.map((it) => it.url).filter(Boolean));
     scheduleDraw();
 });
 

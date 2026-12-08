@@ -682,3 +682,47 @@ def test_solver_api_endpoints_and_persisted_solved_badge(tmp_path, monkeypatch):
     assert up_solve.status_code == 200
     assert up_solve.json()["solved"]["meta_source"] == "astrometry_solved"
 
+
+
+def test_large_and_non_8bit_images_get_capped_webp_previews(tmp_path):
+    """Regression: the sky map redraws served images every frame, so nothing above
+    MAX_PREVIEW_DIM_PX (or in a 16-bit mode) may be served as the original file."""
+    from backend.user_images_service import MAX_PREVIEW_DIM_PX
+
+    photo_dir = tmp_path / "photos"
+    photo_dir.mkdir()
+    cache_dir = tmp_path / "image_cache"
+    cache_dir.mkdir()
+
+    big_w = MAX_PREVIEW_DIM_PX + 200  # between the cap and the old 2560 px threshold
+    Image.new("RGB", (big_w, 1100), color=(40, 60, 90)).save(photo_dir / "big_rgb.jpg")
+    palette_png = Image.new("P", (big_w, 900))
+    palette_png.putpalette([0, 0, 0, 200, 30, 30] + [0] * (254 * 3))
+    palette_png.paste(1, (0, 0, big_w, 900))
+    palette_png.save(photo_dir / "big_palette.png")
+    arr16 = np.linspace(500, 60000, 300 * 400, dtype=np.uint16).reshape(300, 400)
+    Image.fromarray(arr16).save(photo_dir / "small_16bit.png")
+    Image.new("RGB", (800, 600), color=(10, 20, 30)).save(photo_dir / "small_rgb.jpg")
+
+    mgr = UserImageManager(
+        cache_dir=str(cache_dir), overrides_file=str(tmp_path / "overrides.json")
+    )
+    res = mgr.scan_folder(str(photo_dir))
+    assert res["errors"] == []
+    by_name = {it["filename"]: it for it in res["images"]}
+
+    for name in ("big_rgb.jpg", "big_palette.png", "small_16bit.png"):
+        served = mgr.resolve_served_image_path(by_name[name]["id"], str(photo_dir))
+        assert served is not None and served.endswith(".webp"), name
+        with Image.open(served) as prev:
+            assert max(prev.size) <= MAX_PREVIEW_DIM_PX
+            assert prev.mode == "RGB"
+            if name == "big_palette.png":
+                # palette indices must be mapped to colours, not auto-stretched
+                r, g, b = prev.getpixel((10, 10))
+                assert r > 150 and g < 80 and b < 80
+        # reported dimensions stay those of the original (used for WCS geometry)
+        assert by_name[name]["width_px"] in (big_w, 400)
+
+    small = mgr.resolve_served_image_path(by_name["small_rgb.jpg"]["id"], str(photo_dir))
+    assert small == str(photo_dir / "small_rgb.jpg")

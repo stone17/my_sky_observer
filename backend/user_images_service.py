@@ -42,6 +42,8 @@ TIFF_EXTS = {".tif", ".tiff"}
 DIRECT_WEB_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 MAX_PREVIEW_DIM_PX = 2048
+# 8-bit PIL modes browsers display as-is (and that convert("RGB") maps faithfully)
+WEB_SAFE_PIL_MODES = ("RGB", "RGBA", "L", "LA", "P")
 MAX_SCANNED_IMAGES = 500
 
 
@@ -1191,11 +1193,19 @@ class UserImageManager:
                 elif isinstance(raw_xmp, str):
                     context["xmp_xml"] = raw_xmp
 
-                if needs_preview or max(width_px, height_px) > 2560:
+                # Browsers draw whatever we serve on every sky-map frame, so anything larger
+                # than the preview size (or in a non-8-bit mode such as 16-bit PNG) is
+                # converted to a capped WebP preview.
+                if (
+                    needs_preview
+                    or max(width_px, height_px) > MAX_PREVIEW_DIM_PX
+                    or im.mode not in WEB_SAFE_PIL_MODES
+                ):
                     os.makedirs(self.preview_dir, exist_ok=True)
                     cand_preview = os.path.join(self.preview_dir, f"{image_id}.webp")
                     if not os.path.isfile(cand_preview):
-                        if im.mode in ("RGB", "RGBA"):
+                        # Palette images hold indices, not intensities: never auto-stretch them.
+                        if im.mode in ("RGB", "RGBA", "P"):
                             pil_im = im.convert("RGB")
                         else:
                             rgb_u8 = _astro_array_to_uint8_rgb(np.asarray(im))
