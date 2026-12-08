@@ -153,3 +153,13 @@ def test_server_mode_blocks_astap_path_and_folder_changes(server_mode, stored_so
         json={"plate_solver": {"astap_path": "/opt/astap/astap"}, "min_altitude": 25},
     )
     assert res.status_code == 200
+
+
+@pytest.mark.parametrize("key", ["skyshot_path", "skyshot_index_path"])
+def test_server_mode_blocks_skyshot_path_changes(server_mode, stored_solver_settings, key):
+    res = client.post("/api/user-images/solver-settings", json={key: "/bin/sh"})
+    assert res.status_code == 403
+    assert not load_settings()["plate_solver"].get(key)
+
+    res = client.post("/api/settings", json={"plate_solver": {key: "/bin/sh"}})
+    assert res.status_code == 403

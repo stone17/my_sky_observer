@@ -606,12 +606,19 @@ def enforce_server_mode_restrictions(current_settings: dict, data: dict) -> None
             "Changing the user images folder is disabled in server mode (MSO_SERVER_MODE)."
         )
     new_ps = data.get("plate_solver")
-    if isinstance(new_ps, dict) and "astap_path" in new_ps:
+    if isinstance(new_ps, dict):
         cur_ps = current_settings.get("plate_solver") or {}
-        if str(new_ps.get("astap_path") or "").strip() != str(cur_ps.get("astap_path") or "").strip():
-            raise ServerModeRestrictionError(
-                "Changing the ASTAP executable path is disabled in server mode (MSO_SERVER_MODE)."
-            )
+        for key, label in (
+            ("astap_path", "ASTAP executable path"),
+            ("skyshot_path", "Skyshot executable path"),
+            ("skyshot_index_path", "Skyshot index folder"),
+        ):
+            if key in new_ps and str(new_ps.get(key) or "").strip() != str(
+                cur_ps.get(key) or ""
+            ).strip():
+                raise ServerModeRestrictionError(
+                    f"Changing the {label} is disabled in server mode (MSO_SERVER_MODE)."
+                )
 
 
 def merge_settings_update(current_settings: dict, data: dict) -> dict:

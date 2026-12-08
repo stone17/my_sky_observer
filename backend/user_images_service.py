@@ -1120,7 +1120,7 @@ class UserImageManager:
                 "solved_source",
             ):
                 entry.pop(k, None)
-        elif patch.get("solved_source") in ("astap_solved", "astrometry_solved"):
+        elif patch.get("solved_source") in ("astap_solved", "skyshot_solved", "astrometry_solved"):
             entry["solved_source"] = str(patch["solved_source"])
             entry.pop("manual", None)
         elif any(k in patch for k in ("ra", "dec", "fov_w", "fov_h", "rotation_deg", "flip_x")):
@@ -1347,7 +1347,7 @@ class UserImageManager:
                         public_item[fk] = ov[fk]
                 if "flip_x" in ov:
                     public_item["flip_x"] = bool(ov["flip_x"])
-                if ov.get("solved_source") in ("astap_solved", "astrometry_solved"):
+                if ov.get("solved_source") in ("astap_solved", "skyshot_solved", "astrometry_solved"):
                     has_coords = (
                         public_item.get("ra") is not None
                         and public_item.get("dec") is not None

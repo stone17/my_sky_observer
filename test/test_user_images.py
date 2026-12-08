@@ -747,3 +747,158 @@ def test_linear_float_stack_with_negative_outlier_is_still_stretched():
     # Same MTF-stretched background as without the outlier (was skipped before the fix).
     assert abs(float(np.median(out)) - float(np.median(ref))) <= 3
     assert 15 < float(np.median(out)) < 80
+
+
+def _skyshot_wcs_header() -> str:
+    hdr = fits.Header()
+    hdr["CTYPE1"] = "RA---TAN"
+    hdr["CTYPE2"] = "DEC--TAN"
+    hdr["CRVAL1"] = 10.6847
+    hdr["CRVAL2"] = 41.2687
+    hdr["CRPIX1"] = 300.5
+    hdr["CRPIX2"] = 200.5
+    hdr["CD1_1"] = -0.0015
+    hdr["CD1_2"] = 0.0002
+    hdr["CD2_1"] = 0.0002
+    hdr["CD2_2"] = 0.0015
+    return hdr.tostring()
+
+
+@pytest.mark.parametrize("ext", [".jpg", ".fits", ".webp"])
+def test_skyshot_cli_solver_hinted_then_blind_pass_and_row_order(tmp_path, monkeypatch, ext):
+    import asyncio
+    import json
+    import subprocess
+    import backend.plate_solver as ps_mod
+    from backend.plate_solver import SkyshotCliSolver
+
+    fake_exe = tmp_path / "skyshot"
+    fake_exe.write_bytes(b"#!")
+    bundle_dir = tmp_path / "skyshot-full-2026.10.17.2"
+    index_dir = bundle_dir / "index"  # layout written by tools/fetch_data.py
+    index_dir.mkdir(parents=True)
+    (index_dir / "manifest.json").write_text("{}")
+
+    photo_dir = tmp_path / "user_photos"
+    photo_dir.mkdir()
+    img_path = photo_dir / f"M31_cropped{ext}"
+    if ext == ".fits":
+        fits.PrimaryHDU(np.zeros((400, 600), dtype=np.float32)).writeto(img_path)
+    else:
+        Image.new("RGB", (600, 400), color=(20, 30, 50)).save(img_path)
+
+    wcs_text = _skyshot_wcs_header()
+    recorded_cmds = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        recorded_cmds.append(list(cmd))
+        assert cmd[:2] == [str(fake_exe), "solve"]
+        assert cmd[cmd.index("--index") + 1] == str(index_dir)
+        # Skyshot reads FITS/PNG/JPEG/TIFF natively; anything else is staged as PNG
+        assert os.path.splitext(cmd[2])[1] == (".png" if ext == ".webp" else ext)
+        if "--min-fov" in cmd:
+            out = {"schema_version": 1, "solution": {"status": "unsolved", "reason": "No verified hypothesis"}}
+            return subprocess.CompletedProcess(cmd, 1, json.dumps(out), "")
+        with open(cmd[cmd.index("--wcs") + 1], "w", encoding="ascii") as f:
+            f.write(wcs_text)
+        out = {"schema_version": 1, "solution": {"status": "solved", "width": 600, "height": 400}}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
+
+    monkeypatch.setattr(ps_mod.subprocess, "run", fake_subprocess_run)
+
+    settings = {
+        "plate_solver": {
+            "skyshot_path": str(fake_exe),
+            "skyshot_index_path": str(bundle_dir),
+            "timeout_sec": 30,
+        },
+        "telescope": {"focal_length": 400.0},
+        "camera": {"sensor_width": 23.5, "sensor_height": 15.6},
+    }
+    solver = SkyshotCliSolver()
+    assert solver.get_status(settings)["available"] is True
+
+    solved = asyncio.run(
+        solver.solve_file(filepath=str(img_path), width_px=600, height_px=400, settings=settings)
+    )
+
+    # Pass 1 narrows the FOV from the rig hint; pass 2 is a fully blind retry
+    assert len(recorded_cmds) == 2
+    lo = float(recorded_cmds[0][recorded_cmds[0].index("--min-fov") + 1])
+    hi = float(recorded_cmds[0][recorded_cmds[0].index("--max-fov") + 1])
+    assert lo < 3.36 < hi  # 23.5 mm sensor at 400 mm ~ 3.36 deg long side
+    assert "--min-fov" not in recorded_cmds[1]
+
+    assert solved["meta_source"] == "skyshot_solved"
+    assert solved["is_plate_solved"] is True
+    assert abs(solved["fov_w"] - 0.9) < 0.02
+    assert abs(solved["fov_h"] - 0.6) < 0.02
+
+    # Skyshot measures y along file row order: bottom-up for FITS, top-down for rasters
+    # (same convention as Astrometry.net on a JPEG).
+    marker = "" if ext == ".fits" else "COMMENT Astrometry.net".ljust(80)
+    reference = SidecarWcsExtractor.parse_wcs_bytes(
+        (marker + wcs_text).encode("ascii"), 600, 400
+    )
+    assert abs(solved["rotation_deg"] - reference["rotation_deg"]) < 1e-6
+    assert solved["flip_x"] == reference["flip_x"]
+
+    assert os.listdir(photo_dir) == [img_path.name]
+
+
+def test_skyshot_cli_solver_requires_index_and_reports_cli_errors(tmp_path, monkeypatch):
+    import asyncio
+    import subprocess
+    import backend.plate_solver as ps_mod
+    from backend.plate_solver import SkyshotCliSolver
+
+    fake_exe = tmp_path / "skyshot"
+    fake_exe.write_bytes(b"#!")
+    img_path = tmp_path / "frame.png"
+    Image.new("RGB", (64, 48)).save(img_path)
+
+    solver = SkyshotCliSolver()
+    no_index = {"plate_solver": {"skyshot_path": str(fake_exe)}}
+    assert solver.get_status(no_index)["available"] is False
+    with pytest.raises(ValueError, match="index"):
+        asyncio.run(solver.solve_file(str(img_path), 64, 48, settings=no_index))
+
+    empty_index = {
+        "plate_solver": {"skyshot_path": str(fake_exe), "skyshot_index_path": str(tmp_path)}
+    }
+    assert solver.get_status(empty_index)["available"] is False  # no manifest.json
+
+    (tmp_path / "manifest.json").write_text("{}")
+    settings = empty_index
+    monkeypatch.setattr(
+        ps_mod.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, "", "Error: bad index manifest\n"),
+    )
+    with pytest.raises(ValueError, match="bad index manifest"):
+        asyncio.run(solver.solve_file(str(img_path), 64, 48, settings=settings))
+
+
+def test_skyshot_index_resolution_layouts_and_env(tmp_path, monkeypatch):
+    from backend.plate_solver import SkyshotCliSolver
+
+    volume = tmp_path / "skyshot-index"
+    for name in ("skyshot-full-2026.09.01.1", "skyshot-full-2026.10.17.2"):
+        (volume / name / "index").mkdir(parents=True)
+        (volume / name / "index" / "manifest.json").write_text("{}")
+    (volume / ".cache").mkdir()
+    newest = str(volume / "skyshot-full-2026.10.17.2" / "index")
+
+    resolve = SkyshotCliSolver.resolve_index
+    # Volume of bundles -> newest bundle; bundle root -> its index/; index itself -> as is
+    assert resolve({"plate_solver": {"skyshot_index_path": str(volume)}}) == newest
+    assert resolve({"plate_solver": {"skyshot_index_path": os.path.dirname(newest)}}) == newest
+    assert resolve({"plate_solver": {"skyshot_index_path": newest}}) == newest
+
+    # Operator-set env var is the fallback when settings leave the path blank
+    monkeypatch.setenv("MSO_SKYSHOT_INDEX", str(volume))
+    assert resolve({"plate_solver": {}}) == newest
+    monkeypatch.setenv("MSO_SKYSHOT_INDEX", str(tmp_path / "missing"))
+    assert resolve({}) is None
+    monkeypatch.delenv("MSO_SKYSHOT_INDEX")
+    assert resolve({}) is None

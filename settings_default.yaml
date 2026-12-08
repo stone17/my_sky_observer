@@ -50,6 +50,8 @@ image_server:
 
 plate_solver:
   astap_path: ""
+  skyshot_path: ""
+  skyshot_index_path: ""
   astrometry_api_key: ""
   astrometry_api_url: "https://nova.astrometry.net"
   timeout_sec: 120

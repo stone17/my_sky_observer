@@ -47,6 +47,8 @@ let cancelBatchSolveFlag = false;
 
 const solverForm = ref({
     astap_path: '',
+    skyshot_path: '',
+    skyshot_index_path: '',
     astrometry_api_key: '',
     astrometry_api_url: 'https://nova.astrometry.net',
     timeout_sec: 120
@@ -72,6 +74,8 @@ watch(
             const st = await fetchPlateSolverStatus();
             if (st?.config) {
                 solverForm.value.astap_path = st.config.astap_path || '';
+                solverForm.value.skyshot_path = st.config.skyshot_path || '';
+                solverForm.value.skyshot_index_path = st.config.skyshot_index_path || '';
                 solverForm.value.astrometry_api_url =
                     st.config.astrometry_api_url || 'https://nova.astrometry.net';
                 solverForm.value.timeout_sec = st.config.timeout_sec || 120;
@@ -95,11 +99,14 @@ const unmappedCount = computed(() =>
 );
 
 const astapReady = computed(() => Boolean(plateSolverStatus.value?.astap?.available));
+const skyshotReady = computed(() => Boolean(plateSolverStatus.value?.skyshot?.available));
 const astrometryReady = computed(() => Boolean(plateSolverStatus.value?.astrometry_net?.available));
 
 const handleSaveSolverSettings = async () => {
     const payload = {
         astap_path: solverForm.value.astap_path,
+        skyshot_path: solverForm.value.skyshot_path,
+        skyshot_index_path: solverForm.value.skyshot_index_path,
         astrometry_api_url: solverForm.value.astrometry_api_url,
         timeout_sec: solverForm.value.timeout_sec
     };
@@ -117,23 +124,36 @@ const handleClearAstrometryKey = async () => {
     solverForm.value.astrometry_api_key = '';
 };
 
+const SOLVER_NOT_READY = {
+    astap: [
+        'Local ASTAP was not auto-detected. Install ASTAP or set its executable path in Plate Solving Settings below.',
+        'ASTAP Not Configured'
+    ],
+    skyshot: [
+        'Skyshot needs its executable and a downloaded index folder. Set both in Plate Solving Settings below.',
+        'Skyshot Not Configured'
+    ],
+    astrometry_net: [
+        'Enter your free nova.astrometry.net API key (or local ansvr URL) in Plate Solving Settings below.',
+        'Astrometry.net Key Required'
+    ]
+};
+
+const ensureSolverReady = (solverName) => {
+    const ready = {
+        astap: astapReady.value,
+        skyshot: skyshotReady.value,
+        astrometry_net: astrometryReady.value
+    }[solverName];
+    if (ready) return true;
+    showSolverConfig.value = true;
+    const [msg, title] = SOLVER_NOT_READY[solverName] || ['Solver is not configured.', 'Solver Not Ready'];
+    pushErrorToast(msg, title);
+    return false;
+};
+
 const handleSolveSingle = async (item, solverName) => {
-    if (solverName === 'astap' && !astapReady.value) {
-        showSolverConfig.value = true;
-        pushErrorToast(
-            'Local ASTAP was not auto-detected. Install ASTAP or set its executable path in Plate Solving Settings below.',
-            'ASTAP Not Configured'
-        );
-        return;
-    }
-    if (solverName === 'astrometry_net' && !astrometryReady.value) {
-        showSolverConfig.value = true;
-        pushErrorToast(
-            'Enter your free nova.astrometry.net API key (or local ansvr URL) in Plate Solving Settings below.',
-            'Astrometry.net Key Required'
-        );
-        return;
-    }
+    if (!ensureSolverReady(solverName)) return;
     await solveUserSkyImage(item, solverName);
 };
 
@@ -145,16 +165,7 @@ const handleBatchSolve = async (solverName) => {
     const targets = userSkyImages.value.filter((it) => !it.mapped || it.needs_review);
     if (targets.length === 0) return;
 
-    if (solverName === 'astap' && !astapReady.value) {
-        showSolverConfig.value = true;
-        pushErrorToast('Set your ASTAP path in Plate Solving Settings first.', 'ASTAP Not Detected');
-        return;
-    }
-    if (solverName === 'astrometry_net' && !astrometryReady.value) {
-        showSolverConfig.value = true;
-        pushErrorToast('Set your Astrometry.net API key in Plate Solving Settings first.', 'API Key Required');
-        return;
-    }
+    if (!ensureSolverReady(solverName)) return;
 
     isBatchSolving.value = true;
     cancelBatchSolveFlag = false;
@@ -215,6 +226,7 @@ const handleBrowserFilesSelected = async (evt) => {
 const formatSourceBadge = (item) => {
     const src = item.meta_source || 'unmapped';
     if (src === 'astap_solved') return { text: 'ASTAP Solved', cls: 'solved' };
+    if (src === 'skyshot_solved') return { text: 'Skyshot Solved', cls: 'solved' };
     if (src === 'astrometry_solved') return { text: 'Astrometry.net', cls: 'solved' };
     if (src === 'fits_wcs') return { text: 'FITS WCS', cls: 'solved' };
     if (src === 'avm_xmp' || src === 'sidecar_xmp') return { text: 'AVM / XMP', cls: 'solved' };
@@ -534,6 +546,9 @@ onUnmounted(releaseKeyLayer);
                                 <span class="solver-pill" :class="{ ready: astapReady }">
                                     ⚡ ASTAP: {{ astapReady ? 'Ready' : 'Not found' }}
                                 </span>
+                                <span class="solver-pill" :class="{ ready: skyshotReady }">
+                                    🚀 Skyshot: {{ skyshotReady ? 'Ready' : 'Not set up' }}
+                                </span>
                                 <span class="solver-pill" :class="{ ready: astrometryReady }">
                                     🌐 Astrometry.net: {{ astrometryReady ? 'Ready' : 'No API key' }}
                                 </span>
@@ -556,6 +571,34 @@ onUnmounted(releaseKeyLayer);
                                         type="text"
                                         v-model="solverForm.astap_path"
                                         placeholder="Leave blank to auto-detect (e.g. C:\Program Files\ASTAP\astap_cli.exe)"
+                                        class="uimg-input compact"
+                                    />
+                                </div>
+                                <div>
+                                    <label class="mini-lbl">
+                                        Skyshot Executable / Folder Path
+                                        <span v-if="plateSolverStatus.skyshot?.executable" class="detected-note">
+                                            (Detected: {{ plateSolverStatus.skyshot.executable }})
+                                        </span>
+                                    </label>
+                                    <input
+                                        type="text"
+                                        v-model="solverForm.skyshot_path"
+                                        placeholder="Blank = PATH or ~/.cargo/bin/skyshot"
+                                        class="uimg-input compact"
+                                    />
+                                </div>
+                                <div>
+                                    <label class="mini-lbl">
+                                        Skyshot Index Folder
+                                        <span v-if="plateSolverStatus.skyshot?.index_path" class="detected-note">
+                                            (✓ Found)
+                                        </span>
+                                    </label>
+                                    <input
+                                        type="text"
+                                        v-model="solverForm.skyshot_index_path"
+                                        placeholder="e.g. ~/skyshot/data/skyshot-full-2026.10.17.2"
                                         class="uimg-input compact"
                                     />
                                 </div>
@@ -589,7 +632,7 @@ onUnmounted(releaseKeyLayer);
                             </div>
                             <div class="solver-save-row">
                                 <span class="uimg-hint">
-                                    <strong>Tip:</strong> ASTAP solves stacks/FITS in ~1–2s offline; Astrometry.net blind-solves heavily edited/cropped JPEGs; <strong>✥ Align</strong> lets you place any photo visually on the Sky Map.
+                                    <strong>Tip:</strong> ASTAP solves stacks/FITS in ~1–2s offline; Skyshot blind-solves offline in milliseconds with no hints (needs its ~840 MB index); Astrometry.net blind-solves heavily edited/cropped JPEGs; <strong>✥ Align</strong> lets you place any photo visually on the Sky Map.
                                 </span>
                                 <div class="solver-btn-group">
                                     <button
@@ -635,6 +678,15 @@ onUnmounted(releaseKeyLayer);
                                     title="Blind-solve unmapped/estimated images online with Astrometry.net"
                                 >
                                     🌐 Solve via Astrometry.net
+                                </button>
+                                <button
+                                    v-if="!isBatchSolving"
+                                    type="button"
+                                    class="uimg-btn compact"
+                                    @click="handleBatchSolve('skyshot')"
+                                    title="Blind-solve unmapped/estimated images offline with Skyshot"
+                                >
+                                    🚀 Solve via Skyshot
                                 </button>
                             </div>
                         </div>
@@ -694,6 +746,15 @@ onUnmounted(releaseKeyLayer);
                                             @click="handleSolveSingle(img, 'astap')"
                                         >
                                             {{ solvingImageIds[img.id] === 'astap' ? '⟳ ASTAP…' : '⚡ ASTAP' }}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="row-btn solve"
+                                            :disabled="Boolean(solvingImageIds[img.id])"
+                                            title="Fast offline blind plate-solve with Skyshot"
+                                            @click="handleSolveSingle(img, 'skyshot')"
+                                        >
+                                            {{ solvingImageIds[img.id] === 'skyshot' ? '⟳ Skyshot…' : '🚀 Skyshot' }}
                                         </button>
                                         <button
                                             type="button"

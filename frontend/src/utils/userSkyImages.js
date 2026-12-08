@@ -74,15 +74,22 @@ export const userImagesVersion = ref(0);
 // --- Plate Solver Status & In-Flight Tracking ---
 export const plateSolverStatus = ref({
     astap: { available: false, executable: '' },
+    skyshot: { available: false, executable: '', index_path: '' },
     astrometry_net: { available: false, has_api_key: false, api_url: 'https://nova.astrometry.net' },
     config: {
         astap_path: '',
+        skyshot_path: '',
+        skyshot_index_path: '',
         astrometry_api_url: 'https://nova.astrometry.net',
         has_astrometry_api_key: false,
         timeout_sec: 120
     }
 });
-export const solvingImageIds = ref({}); // { [imageId]: 'astap' | 'astrometry_net' }
+export const solvingImageIds = ref({}); // { [imageId]: 'astap' | 'skyshot' | 'astrometry_net' }
+
+const SOLVER_LABELS = { astap: 'ASTAP', skyshot: 'Skyshot', astrometry_net: 'Astrometry.net' };
+const SOLVED_SOURCE_TAGS = { astap: 'astap_solved', skyshot: 'skyshot_solved', astrometry_net: 'astrometry_solved' };
+const SOLVED_SOURCES = new Set(Object.values(SOLVED_SOURCE_TAGS));
 
 // --- Interactive Sky View Visual Alignment State ---
 export const aligningPhotoId = ref(null);
@@ -415,7 +422,7 @@ export const updateUserImageOverride = async (item, patch) => {
             delete cur.flip_x;
             delete cur.manual;
             delete cur.solved_source;
-        } else if (patch.solved_source === 'astap_solved' || patch.solved_source === 'astrometry_solved') {
+        } else if (SOLVED_SOURCES.has(patch.solved_source)) {
             for (const fk of ['ra', 'dec', 'fov_w', 'fov_h', 'rotation_deg']) {
                 if (patch[fk] !== undefined && patch[fk] !== null && Number.isFinite(Number(patch[fk]))) {
                     cur[fk] = Number(patch[fk]);
@@ -1079,7 +1086,7 @@ export const solveUserSkyImage = async (item, solverName = 'astap', explicitHint
     if (hints.fov_w === undefined && Number.isFinite(Number(item.fov_w))) hints.fov_w = Number(item.fov_w);
     if (hints.fov_h === undefined && Number.isFinite(Number(item.fov_h))) hints.fov_h = Number(item.fov_h);
 
-    const solverLabel = solverName === 'astap' ? 'ASTAP' : 'Astrometry.net';
+    const solverLabel = SOLVER_LABELS[solverName] || solverName;
 
     try {
         if (userImagesSourceMode.value === 'browser') {
@@ -1109,7 +1116,7 @@ export const solveUserSkyImage = async (item, solverName = 'astap', explicitHint
                 fov_h: solved.fov_h,
                 rotation_deg: solved.rotation_deg,
                 flip_x: solved.flip_x,
-                solved_source: solverName === 'astap' ? 'astap_solved' : 'astrometry_solved',
+                solved_source: SOLVED_SOURCE_TAGS[solverName] || 'astrometry_solved',
                 visible: true
             });
             showUserImages.value = true;

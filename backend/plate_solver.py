@@ -22,6 +22,7 @@ from .config import SERVER_MODE, env_flag
 from .user_images_service import (
     FITS_EXTS,
     FilenameCatalogExtractor,
+    FitsWcsExtractor,
     SidecarWcsExtractor,
     _astro_array_to_uint8_rgb,
     _clamp_dec_deg,
@@ -35,6 +36,8 @@ def normalize_plate_solver_settings(settings: dict) -> dict:
     raw = settings.get("plate_solver")
     cfg = dict(raw) if isinstance(raw, dict) else {}
     cfg["astap_path"] = str(cfg.get("astap_path") or "").strip()
+    cfg["skyshot_path"] = str(cfg.get("skyshot_path") or "").strip()
+    cfg["skyshot_index_path"] = str(cfg.get("skyshot_index_path") or "").strip()
     cfg["astrometry_api_key"] = str(cfg.get("astrometry_api_key") or "").strip()
     api_url = str(cfg.get("astrometry_api_url") or "https://nova.astrometry.net").strip()
     cfg["astrometry_api_url"] = api_url.rstrip("/") or "https://nova.astrometry.net"
@@ -533,6 +536,307 @@ class AstapCliSolver(PlateSolver):
             )
 
 
+class SkyshotCliSolver(PlateSolver):
+    """Fast offline blind plate-solver invoking the Skyshot CLI (github.com/ashtree74/skyshot-solver).
+
+    Skyshot needs a separately downloaded index directory (e.g. the "Full learned" bundle).
+    It solves FITS/PNG/JPEG/TIFF natively and needs no position or scale hint; a known
+    rig FOV is used only to narrow a first pass, followed by a blind pass.
+    """
+
+    solver_id = "skyshot"
+
+    NATIVE_EXTS = (".fits", ".fit", ".fts", ".png", ".jpg", ".jpeg", ".tif", ".tiff")
+    # Per-pass search budget handed to Skyshot (--deadline-ms). Its own default is 2 s,
+    # tuned for raw frames; stretched/processed user photos benefit from more headroom.
+    DEADLINE_MS = 10000
+
+    @staticmethod
+    def resolve_executable(settings: Optional[dict] = None) -> Optional[str]:
+        ps_cfg = (settings or {}).get("plate_solver") or {}
+        names = ("skyshot.exe", "skyshot") if sys.platform == "win32" else ("skyshot",)
+        configured = str(ps_cfg.get("skyshot_path") or "").strip()
+        if configured:
+            expanded = os.path.abspath(os.path.expanduser(configured))
+            if os.path.isfile(expanded):
+                return expanded
+            if os.path.isdir(expanded):
+                for sub in ("", os.path.join("target", "release")):
+                    for bin_name in names:
+                        cand = os.path.join(expanded, sub, bin_name)
+                        if os.path.isfile(cand):
+                            return cand
+
+        found = shutil.which("skyshot")
+        if found and os.path.isfile(found):
+            return os.path.abspath(found)
+
+        # `cargo install --path .` puts the binary in ~/.cargo/bin, often not on the app's PATH
+        cargo_home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
+        for bin_name in names:
+            cand = os.path.join(cargo_home, "bin", bin_name)
+            if os.path.isfile(cand):
+                return os.path.abspath(cand)
+        return None
+
+    @staticmethod
+    def _find_index_dir(root: str) -> Optional[str]:
+        """Locate a Skyshot index (a directory holding manifest.json) at or under `root`.
+
+        Accepts the index itself, a bundle installed by tools/fetch_data.py (`<dest>/index`),
+        or a folder of such bundles (e.g. a Docker volume); the newest-named bundle wins.
+        """
+        if not os.path.isdir(root):
+            return None
+        candidates = [root, os.path.join(root, "index")]
+        try:
+            subdirs = sorted(
+                (e.path for e in os.scandir(root) if e.is_dir() and not e.name.startswith(".")),
+                reverse=True,
+            )
+        except OSError:
+            subdirs = []
+        candidates.extend(os.path.join(d, "index") for d in subdirs)
+        for cand in candidates:
+            if os.path.isfile(os.path.join(cand, "manifest.json")):
+                return cand
+        return None
+
+    @classmethod
+    def resolve_index(cls, settings: Optional[dict] = None) -> Optional[str]:
+        """Index from Plate Solving Settings, else MSO_SKYSHOT_INDEX (set by the operator,
+        e.g. in Docker, where server mode blocks changing the path through the API)."""
+        ps_cfg = (settings or {}).get("plate_solver") or {}
+        configured = str(ps_cfg.get("skyshot_index_path") or "").strip()
+        if not configured:
+            configured = os.environ.get("MSO_SKYSHOT_INDEX", "").strip()
+        if not configured:
+            return None
+        return cls._find_index_dir(os.path.abspath(os.path.expanduser(configured)))
+
+    def get_status(self, settings: Optional[dict] = None) -> dict:
+        exe = self.resolve_executable(settings)
+        index = self.resolve_index(settings)
+        return {
+            "available": exe is not None and index is not None,
+            "executable": exe or "",
+            "index_path": index or "",
+        }
+
+    def _require_setup(self, settings: Optional[dict]) -> Tuple[str, str]:
+        exe = self.resolve_executable(settings)
+        if not exe:
+            raise ValueError(
+                "Skyshot executable was not found. Build/install skyshot-solver or set the "
+                "Skyshot path in Plate Solving Settings."
+            )
+        index = self.resolve_index(settings)
+        if not index:
+            raise ValueError(
+                "Skyshot index was not found (no manifest.json in the configured folder). "
+                "Download it with tools/fetch_data.py --preset full and set its folder in "
+                "Plate Solving Settings (or MSO_SKYSHOT_INDEX)."
+            )
+        return exe, index
+
+    @staticmethod
+    def _fov_range(hints: dict) -> Optional[Tuple[float, float]]:
+        """Skyshot's --min-fov/--max-fov bound the long-side field of view in degrees."""
+        known = [f for f in (hints.get("fov_w"), hints.get("fov_h")) if f]
+        if not known:
+            return None
+        fov_long = max(known)
+        lo = max(0.1, fov_long / 2.0)
+        hi = min(90.0, fov_long * 2.0)
+        return (lo, hi) if lo < hi else None
+
+    def _run_skyshot_sync(
+        self,
+        exe_path: str,
+        index_path: str,
+        input_filepath: str,
+        orig_w: int,
+        orig_h: int,
+        hints: dict,
+        timeout_sec: int,
+    ) -> dict:
+        with tempfile.TemporaryDirectory(prefix="skyobs_skyshot_") as tmpdir:
+            ext = os.path.splitext(input_filepath)[1].lower()
+            staged_input = input_filepath
+            if ext not in self.NATIVE_EXTS:
+                png_bytes, _, _, _, _ = _prepare_image_for_solving(
+                    filepath=input_filepath, max_dim_px=0, output_format="PNG"
+                )
+                staged_input = os.path.join(tmpdir, "input.png")
+                with open(staged_input, "wb") as f:
+                    f.write(png_bytes)
+            # Skyshot measures pixel y along the file's row order: bottom-up for FITS,
+            # top-down for PNG/JPEG/TIFF.
+            y_origin_bottom = os.path.splitext(staged_input)[1].lower() in FITS_EXTS
+
+            attempts: List[List[str]] = []
+            fov_range = self._fov_range(hints)
+            if fov_range is not None:
+                attempts.append(
+                    ["--min-fov", f"{fov_range[0]:.4f}", "--max-fov", f"{fov_range[1]:.4f}"]
+                )
+            if hints.get("blind_fallback", True) or not attempts:
+                attempts.append([])
+
+            last_reason = ""
+            for idx, extra in enumerate(attempts):
+                wcs_path = os.path.join(tmpdir, f"solve_{idx}.wcs")
+                cmd = [
+                    exe_path,
+                    "solve",
+                    staged_input,
+                    "--index",
+                    index_path,
+                    "--wcs",
+                    wcs_path,
+                    "--deadline-ms",
+                    str(self.DEADLINE_MS),
+                    *extra,
+                ]
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=max(15, timeout_sec),
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError(
+                        f"Skyshot timed out after {timeout_sec}s while solving image."
+                    ) from exc
+                except OSError as exc:
+                    raise ValueError(f"Failed to launch Skyshot '{exe_path}': {exc}") from exc
+
+                if proc.returncode not in (0, 1):
+                    detail = (proc.stderr or "").strip().splitlines()
+                    raise ValueError(
+                        "Skyshot failed"
+                        + (f": {detail[-1]}" if detail else f" (exit code {proc.returncode})")
+                    )
+
+                solution: dict = {}
+                try:
+                    envelope = json.loads(proc.stdout or "{}")
+                    if isinstance(envelope, dict) and isinstance(envelope.get("solution"), dict):
+                        solution = envelope["solution"]
+                except json.JSONDecodeError:
+                    pass
+
+                if proc.returncode == 0 and os.path.isfile(wcs_path):
+                    parsed = self._parse_wcs_file(
+                        wcs_path, solution, orig_w, orig_h, y_origin_bottom
+                    )
+                    if parsed is not None:
+                        return parsed
+
+                status = str(solution.get("status") or "unsolved")
+                reason = str(solution.get("reason") or "").strip()
+                last_reason = f"{status}: {reason}" if reason else status
+
+            detail = f" ({last_reason})" if last_reason else ""
+            raise ValueError(
+                f"Skyshot could not plate-solve this image{detail}. "
+                "Try ASTAP or Astrometry.net, or use Align on Sky."
+            )
+
+    @staticmethod
+    def _parse_wcs_file(
+        wcs_path: str, solution: dict, orig_w: int, orig_h: int, y_origin_bottom: bool
+    ) -> Optional[dict]:
+        try:
+            with open(wcs_path, "rb") as wf:
+                hdr = fits.Header.fromstring(wf.read().decode("ascii", errors="ignore"))
+        except Exception as exc:
+            print(f"Error parsing Skyshot WCS header: {exc}")
+            return None
+        # The header has NAXIS=0; record the solved frame size so the extractor rescales
+        # if Skyshot's frame ever differs from the original image dimensions.
+        sol_w = _parse_float(solution.get("width"))
+        sol_h = _parse_float(solution.get("height"))
+        if sol_w and sol_h:
+            hdr["IMAGEW"] = int(sol_w)
+            hdr["IMAGEH"] = int(sol_h)
+        parsed = FitsWcsExtractor.extract_from_header(
+            hdr, orig_w, orig_h, y_origin_bottom=y_origin_bottom, source_label="skyshot_solved"
+        )
+        if parsed is not None:
+            parsed["meta_source"] = "skyshot_solved"
+            parsed["is_plate_solved"] = True
+        return parsed
+
+    async def solve_file(
+        self,
+        filepath: str,
+        width_px: int = 0,
+        height_px: int = 0,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        exe, index = self._require_setup(settings)
+        if not os.path.isfile(filepath):
+            raise ValueError(f"Image file not found: {filepath}")
+
+        w, h = width_px, height_px
+        if w <= 0 or h <= 0:
+            _, w, h, _, _ = await asyncio.to_thread(
+                _prepare_image_for_solving, filepath, None, os.path.basename(filepath), 256
+            )
+
+        ps_cfg = normalize_plate_solver_settings(dict(settings or {}))
+        merged_hints = self.build_ConsolidatedHints(
+            os.path.basename(filepath), w, h, settings, hints
+        )
+        return await asyncio.to_thread(
+            self._run_skyshot_sync, exe, index, filepath, w, h, merged_hints, ps_cfg["timeout_sec"]
+        )
+
+    async def solve_bytes(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        settings: Optional[dict] = None,
+        hints: Optional[dict] = None,
+    ) -> dict:
+        exe, index = self._require_setup(settings)
+        ext = os.path.splitext(filename)[1].lower()
+        with tempfile.TemporaryDirectory(prefix="skyobs_skyshot_up_") as tmpdir:
+            if ext in self.NATIVE_EXTS:
+                staged = os.path.join(tmpdir, f"upload{ext}")
+                with open(staged, "wb") as f:
+                    f.write(raw_bytes)
+                _, orig_w, orig_h, _, _ = await asyncio.to_thread(
+                    _prepare_image_for_solving, staged, None, filename, 256
+                )
+            else:
+                png_bytes, orig_w, orig_h, _, _ = await asyncio.to_thread(
+                    _prepare_image_for_solving, None, raw_bytes, filename, 0, "PNG"
+                )
+                staged = os.path.join(tmpdir, "upload.png")
+                with open(staged, "wb") as f:
+                    f.write(png_bytes)
+
+            ps_cfg = normalize_plate_solver_settings(dict(settings or {}))
+            merged_hints = self.build_ConsolidatedHints(
+                filename, orig_w, orig_h, settings, hints
+            )
+            return await asyncio.to_thread(
+                self._run_skyshot_sync,
+                exe,
+                index,
+                staged,
+                orig_w,
+                orig_h,
+                merged_hints,
+                ps_cfg["timeout_sec"],
+            )
+
+
 class AstrometryNetSolver(PlateSolver):
     """Blind online/LAN plate-solver using the nova.astrometry.net (or local ansvr) API."""
 
@@ -757,9 +1061,11 @@ class PlateSolverRegistry:
 
     def __init__(self):
         self.astap = AstapCliSolver()
+        self.skyshot = SkyshotCliSolver()
         self.astrometry = AstrometryNetSolver()
         self._solvers: Dict[str, PlateSolver] = {
             self.astap.solver_id: self.astap,
+            self.skyshot.solver_id: self.skyshot,
             self.astrometry.solver_id: self.astrometry,
         }
 
@@ -768,13 +1074,14 @@ class PlateSolverRegistry:
         solver = self._solvers.get(key)
         if solver is None:
             raise ValueError(
-                f"Unknown plate solver '{solver_id}'. Choose 'astap' or 'astrometry_net'."
+                f"Unknown plate solver '{solver_id}'. Choose 'astap', 'skyshot' or 'astrometry_net'."
             )
         return solver
 
     def get_all_status(self, settings: Optional[dict] = None) -> dict:
         return {
             "astap": self.astap.get_status(settings),
+            "skyshot": self.skyshot.get_status(settings),
             "astrometry_net": self.astrometry.get_status(settings),
         }
 

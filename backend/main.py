@@ -902,6 +902,17 @@ async def serve_uploaded_user_sky_preview(preview_id: str):
     )
 
 
+def _public_solver_config(ps_cfg: dict) -> dict:
+    return {
+        "astap_path": ps_cfg["astap_path"],
+        "skyshot_path": ps_cfg["skyshot_path"],
+        "skyshot_index_path": ps_cfg["skyshot_index_path"],
+        "astrometry_api_url": ps_cfg["astrometry_api_url"],
+        "has_astrometry_api_key": bool(ps_cfg["astrometry_api_key"]),
+        "timeout_sec": ps_cfg["timeout_sec"],
+    }
+
+
 @app.get("/api/user-images/solver-status")
 def get_user_images_solver_status():
     settings = load_settings()
@@ -910,12 +921,7 @@ def get_user_images_solver_status():
     return JSONResponse(
         content={
             **status,
-            "config": {
-                "astap_path": ps_cfg["astap_path"],
-                "astrometry_api_url": ps_cfg["astrometry_api_url"],
-                "has_astrometry_api_key": bool(ps_cfg["astrometry_api_key"]),
-                "timeout_sec": ps_cfg["timeout_sec"],
-            },
+            "config": _public_solver_config(ps_cfg),
         }
     )
 
@@ -929,11 +935,12 @@ async def update_user_images_solver_settings(request: Request):
     settings = load_settings()
     ps_cfg = normalize_plate_solver_settings(settings)
 
-    if "astap_path" in data and data["astap_path"] is not None:
-        enforce_server_mode_restrictions(
-            settings, {"plate_solver": {"astap_path": data["astap_path"]}}
-        )
-        ps_cfg["astap_path"] = str(data["astap_path"]).strip()
+    for path_key in ("astap_path", "skyshot_path", "skyshot_index_path"):
+        if path_key in data and data[path_key] is not None:
+            enforce_server_mode_restrictions(
+                settings, {"plate_solver": {path_key: data[path_key]}}
+            )
+            ps_cfg[path_key] = str(data[path_key]).strip()
     if "astrometry_api_url" in data and data["astrometry_api_url"] is not None:
         try:
             ps_cfg["astrometry_api_url"] = validate_astrometry_api_url(
@@ -959,12 +966,7 @@ async def update_user_images_solver_settings(request: Request):
         content={
             "status": "ok",
             **status,
-            "config": {
-                "astap_path": ps_cfg["astap_path"],
-                "astrometry_api_url": ps_cfg["astrometry_api_url"],
-                "has_astrometry_api_key": bool(ps_cfg["astrometry_api_key"]),
-                "timeout_sec": ps_cfg["timeout_sec"],
-            },
+            "config": _public_solver_config(ps_cfg),
         }
     )
 
@@ -1008,9 +1010,10 @@ async def solve_local_user_sky_image(request: Request):
             status_code=500, detail=f"Plate-solving failed: {exc}"
         ) from exc
 
-    solved_tag = (
-        "astap_solved" if solver_name == "astap" else "astrometry_solved"
-    )
+    solved_tag = {
+        "astap": "astap_solved",
+        "skyshot": "skyshot_solved",
+    }.get(solver_name, "astrometry_solved")
     await asyncio.to_thread(
         user_image_manager.save_override,
         info["override_key"],

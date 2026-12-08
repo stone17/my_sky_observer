@@ -14,6 +14,12 @@ services:
       #   docker run --rm -v mysky_data:/d -v mysky_cache:/c alpine chown -R 10001:10001 /d /c
       - mysky_cache:/app/image_cache
       - mysky_data:/app/data
+      # Optional index for the Skyshot offline plate solver (~840 MB installed). Download once:
+      #   docker compose run --rm myskyobserver python /opt/skyshot/tools/fetch_data.py \
+      #     --preset full --dest /app/skyshot-index/skyshot-full-2026.10.17.2 --cache /tmp/skyshot-cache
+      # The app picks up the newest bundle in this volume; no restart is needed.
+      # Index data is for non-commercial use - see LICENSE-DATA.txt inside the bundle.
+      - mysky_skyshot:/app/skyshot-index
     restart: unless-stopped
     environment:
       - TZ=UTC # Adjust to your local timezone if needed, e.g., America/New_York
@@ -24,3 +30,4 @@ services:
 volumes:
   mysky_cache:
   mysky_data:
+  mysky_skyshot:
