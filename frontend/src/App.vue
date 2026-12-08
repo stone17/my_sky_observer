@@ -2549,7 +2549,14 @@ body {
         width: 88%;
         max-width: 400px;
         transform: translateX(100%);
-        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+        /* Fully hide the closed panel once its slide-out finishes, so no edge
+           or shadow can peek into view (e.g. when mobile browser toolbars make
+           vh-based offsets come up short). */
+        visibility: hidden;
+        pointer-events: none;
+        transition:
+            transform 0.25s cubic-bezier(0.16, 1, 0.3, 1),
+            visibility 0s linear 0.25s;
         background: #111827;
         box-shadow: -6px 0 20px rgba(0, 0, 0, 0.65);
         z-index: 2600;
@@ -2557,6 +2564,11 @@ body {
 
     .sidebar.mobile-visible {
         transform: translateX(0);
+        visibility: visible;
+        pointer-events: auto;
+        transition:
+            transform 0.25s cubic-bezier(0.16, 1, 0.3, 1),
+            visibility 0s linear 0s;
     }
 
     .mobile-sidebar-header {
@@ -2628,7 +2640,7 @@ body {
         max-width: 100%;
         border-top: 1px solid #374151;
         border-radius: 14px 14px 0 0;
-        transform: translateY(105%);
+        transform: translateY(calc(100% + 56px + env(safe-area-inset-bottom, 0px) + 24px));
         box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.75);
         overflow: hidden;
     }
