@@ -60,3 +60,12 @@ def test_fetch_custom_image_bad_coords_is_400():
 def test_nina_out_of_range_dec_is_400_not_502():
     res = client.post("/api/nina/framing", json={"ra": 10.0, "dec": 95.0, "rotation": 0})
     assert res.status_code == 400
+
+
+def test_wrap_delta_ra_across_zero():
+    import numpy as np
+    from backend.data_manager import wrap_delta_ra_deg, wrap_delta_ra_rad
+
+    assert wrap_delta_ra_deg(359.9 - 0.1) == pytest.approx(-0.2)
+    assert wrap_delta_ra_deg(0.1 - 359.9) == pytest.approx(0.2)
+    assert float(wrap_delta_ra_rad(np.radians(359.95) - np.radians(0.05))) == pytest.approx(np.radians(-0.1))

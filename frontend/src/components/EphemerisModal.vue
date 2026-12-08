@@ -13,6 +13,7 @@ import {
     locateInSkyView
 } from '../utils/skyViewOptions.js';
 import { formatDateInputYmd, parseObserverLocation } from '../utils/observingTime.js';
+import { useKeyLayerWhile } from '../utils/keyboardLayers.js';
 
 const props = defineProps({
     settings: { type: Object, default: () => ({}) },
@@ -183,18 +184,15 @@ const formatSpanLabel = (ep) => {
 };
 
 const onKeyDown = (e) => {
-    if (e.key === 'Escape' && isEphemerisModalOpen.value) {
+    if (e.key === 'Escape') {
+        e.preventDefault();
         closeEphemerisModal();
     }
 };
 
-onMounted(() => {
-    window.addEventListener('keydown', onKeyDown);
-});
-
-onUnmounted(() => {
-    window.removeEventListener('keydown', onKeyDown);
-});
+// Topmost keyboard layer while open: Escape closes only this modal.
+const releaseKeyLayer = useKeyLayerWhile(watch, () => isEphemerisModalOpen.value, onKeyDown);
+onUnmounted(releaseKeyLayer);
 </script>
 
 <template>

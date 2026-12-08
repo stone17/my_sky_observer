@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted, watch, computed } from 'vue';
 import { computeSensorFov, computeDefaultImageFov } from '../utils/fov.js';
 import { getAstroNightDefaults } from '../utils/timeWindow.js';
+import { pushErrorToast } from '../utils/toast.js';
 import {
     getObjectTypeLabel,
     getObjectTypeIcon,
@@ -557,11 +558,12 @@ const updateCurrentProfile = async () => {
     const profileData = extractEquipmentProfileData(localSettings.value);
 
     try {
-        await fetch(`/api/profiles/${name}`, {
+        const res = await fetch(`/api/profiles/${encodeURIComponent(name)}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(profileData)
         });
+        if (!res.ok) throw new Error(`Saving profile "${name}" failed (HTTP ${res.status})`);
         await fetchProfiles();
         localSettings.value.profiles = JSON.parse(JSON.stringify(profiles.value));
         emitSettings();
@@ -588,14 +590,18 @@ const createProfile = async () => {
 
         emitSettings();
         newProfileName.value = "";
-    } catch (e) { console.error(e); }
+    } catch (e) {
+        console.error(e);
+        pushErrorToast(e?.message || 'Could not save profile', 'Profiles');
+    }
 };
 
 const deleteProfile = async () => {
     if (!selectedProfileName.value) return;
     if (!confirm(`Delete profile "${selectedProfileName.value}"?`)) return;
     try {
-        await fetch(`/api/profiles/${selectedProfileName.value}`, { method: 'DELETE' });
+        const res = await fetch(`/api/profiles/${encodeURIComponent(selectedProfileName.value)}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error(`Deleting profile "${selectedProfileName.value}" failed (HTTP ${res.status})`);
         await fetchProfiles();
 
         if (selectedProfileName.value === localSettings.value.active_profile) {
@@ -605,7 +611,10 @@ const deleteProfile = async () => {
         localSettings.value.profiles = JSON.parse(JSON.stringify(profiles.value));
         emitSettings();
         selectedProfileName.value = null;
-    } catch (e) { console.error(e); }
+    } catch (e) {
+        console.error(e);
+        pushErrorToast(e?.message || 'Could not delete profile', 'Profiles');
+    }
 };
 
 const applyPreset = (cameraName) => {
@@ -1597,6 +1606,7 @@ const activeFiltersCount = computed(() => {
                                     type="button"
                                     class="preset-btn sky-frame-btn"
                                     :class="{ active: userImagesBlendMode === 'normal' }"
+                                    :aria-pressed="userImagesBlendMode === 'normal'"
                                     :disabled="!showUserImages"
                                     @click="userImagesBlendMode = 'normal'"
                                     title="Opaque/alpha overlay directly on top of the sky survey"
@@ -1607,6 +1617,7 @@ const activeFiltersCount = computed(() => {
                                     type="button"
                                     class="preset-btn sky-frame-btn"
                                     :class="{ active: userImagesBlendMode === 'screen' }"
+                                    :aria-pressed="userImagesBlendMode === 'screen'"
                                     :disabled="!showUserImages"
                                     @click="userImagesBlendMode = 'screen'"
                                     title="Screen-blend photos smoothly into the dark night sky"
@@ -2690,6 +2701,11 @@ const activeFiltersCount = computed(() => {
     text-decoration: underline;
 }
 
+.text-btn.active {
+    color: #34d399;
+    font-weight: 600;
+}
+
 .inline-actions {
     display: flex;
     gap: 6px;
@@ -3198,6 +3214,45 @@ const activeFiltersCount = computed(() => {
 .sky-frame-row {
     display: flex;
     gap: 6px;
+}
+
+/* Segmented toggle / preset buttons. Pico styles every <button> as a solid primary
+   button, so the inactive and active states need explicit, distinct styles. */
+.preset-btn {
+    margin: 0;
+    padding: 6px 10px;
+    font-size: 0.76rem;
+    line-height: 1.2;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(30, 41, 59, 0.6);
+    color: #cbd5e1;
+    cursor: pointer;
+    box-shadow: none;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.preset-btn:hover:not(:disabled) {
+    border-color: rgba(96, 165, 250, 0.6);
+    color: #f1f5f9;
+    background: rgba(51, 65, 85, 0.8);
+}
+
+.preset-btn:focus-visible {
+    outline: 2px solid #60a5fa;
+    outline-offset: 1px;
+}
+
+.preset-btn.active {
+    background: rgba(37, 99, 235, 0.9);
+    border-color: #3b82f6;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.preset-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
 }
 
 .sky-frame-btn {

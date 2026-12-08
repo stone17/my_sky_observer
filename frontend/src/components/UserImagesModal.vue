@@ -29,6 +29,7 @@ import {
 import { locateInSkyView } from '../utils/skyViewOptions.js';
 import { computeSensorFov } from '../utils/fov.js';
 import { pushErrorToast } from '../utils/toast.js';
+import { useKeyLayerWhile } from '../utils/keyboardLayers.js';
 
 const props = defineProps({
     settings: { type: Object, default: () => ({}) },
@@ -358,18 +359,15 @@ const handleTogglePhotoVisible = (item) => {
 };
 
 const onKeyDown = (e) => {
-    if (e.key === 'Escape' && isUserImagesModalOpen.value) {
+    if (e.key === 'Escape') {
+        e.preventDefault();
         closeUserImagesModal();
     }
 };
 
-onMounted(() => {
-    window.addEventListener('keydown', onKeyDown);
-});
-
-onUnmounted(() => {
-    window.removeEventListener('keydown', onKeyDown);
-});
+// Topmost keyboard layer while open: Escape closes only this modal.
+const releaseKeyLayer = useKeyLayerWhile(watch, () => isUserImagesModalOpen.value, onKeyDown);
+onUnmounted(releaseKeyLayer);
 </script>
 
 <template>

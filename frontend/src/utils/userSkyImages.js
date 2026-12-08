@@ -649,9 +649,10 @@ const parseIniOrWcsSidecarJs = (text, isWcs, widthPx, heightPx) => {
         for (const rawLine of text.split(/\r?\n/)) {
             const line = rawLine.trim();
             if (!line || line.startsWith('#') || line.startsWith(';') || !line.includes('=')) continue;
-            const [kRaw, vRaw] = line.split('=', 2);
-            const k = kRaw.trim().toUpperCase();
-            const v = vRaw.split(' / ')[0].trim();
+            // Split on the FIRST "=" only; values may themselves contain "=".
+            const eqIdx = line.indexOf('=');
+            const k = line.slice(0, eqIdx).trim().toUpperCase();
+            const v = line.slice(eqIdx + 1).split(' / ')[0].trim();
             kv[k] = v;
             if (k === 'DIMENSIONS') {
                 const m = v.match(/^(\d+)\s*[xX,]\s*(\d+)/);

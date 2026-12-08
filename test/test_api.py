@@ -1316,3 +1316,16 @@ def test_image_resolution_persistence_with_active_profile_and_legacy_keys():
 
 
 
+
+
+def test_profile_names_with_special_characters_round_trip():
+    """Profile names such as '8" f/4 Newton' must work through URL-encoded paths."""
+    from urllib.parse import quote
+
+    name = '8" f/4 Newton'
+    path = f"/api/profiles/{quote(name, safe='')}"
+    res = client.post(path, json={"telescope": {"focal_length": 800}})
+    assert res.status_code == 200
+    assert name in client.get("/api/profiles").json()
+    assert client.delete(path).status_code == 200
+    assert name not in client.get("/api/profiles").json()

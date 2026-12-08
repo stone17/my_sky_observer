@@ -9,6 +9,7 @@ import {
     MIN_IMAGE_FOV_DEG
 } from '../utils/fov.js';
 import { parseObserverLocation } from '../utils/observingTime.js';
+import { angularSeparationDeg, deprojectTan, projectTan } from '../utils/gnomonic.js';
 import {
     getObjectTypeLabel,
     getObjectTypeDescription,
@@ -411,7 +412,6 @@ const fovOverlayObjects = computed(() => {
     const { ra: centerRa, dec: centerDec } = getEffectiveObjectFrameCenter();
     if (Number.isNaN(centerRa) || Number.isNaN(centerDec)) return [];
 
-    const cosDec = Math.max(Math.cos((centerDec * Math.PI) / 180.0), 0.01);
     const halfFov = imgFov * 0.5;
 
     const projectCoord = (ra, dec) => {
@@ -419,14 +419,14 @@ const fovOverlayObjects = computed(() => {
         const numDec = parseFloat(dec);
         if (Number.isNaN(numRa) || Number.isNaN(numDec)) return null;
 
-        let dRa = numRa - centerRa;
-        if (dRa > 180) dRa -= 360;
-        if (dRa < -180) dRa += 360;
-        const dDec = numDec - centerDec;
+        // SkyView images and atlas tiles are gnomonic (TAN); project the same way so
+        // markers stay accurate at high declination and wide fields.
+        const std = projectTan(numRa, numDec, centerRa, centerDec);
+        if (!std) return null;
 
         // Standard astronomical sky survey orientation: North is up (-Y), East is left (-X)
-        const dxDeg = -dRa * cosDec;
-        const dyDeg = -dDec;
+        const dxDeg = -std.xi;
+        const dyDeg = -std.eta;
 
         if (Math.abs(dxDeg) > halfFov * 1.02 || Math.abs(dyDeg) > halfFov * 1.02) {
             return null;
@@ -478,9 +478,7 @@ const fovOverlayObjects = computed(() => {
         const numRa = parseFloat(ra);
         const numDec = parseFloat(dec);
         for (const ex of items) {
-            let dRa = (numRa - ex.ra) * cosDec;
-            let dDec = numDec - ex.dec;
-            const distArcmin = Math.hypot(dRa, dDec) * 60.0;
+            const distArcmin = angularSeparationDeg(numRa, numDec, ex.ra, ex.dec) * 60.0;
             if (distArcmin < 0.35) {
                 return ex;
             }
@@ -618,7 +616,6 @@ const fovSolarBodies = computed(() => {
     const { ra: centerRa, dec: centerDec } = getEffectiveObjectFrameCenter();
     if (!Number.isFinite(centerRa) || !Number.isFinite(centerDec)) return [];
 
-    const cosDec = Math.max(Math.cos((centerDec * Math.PI) / 180.0), 0.01);
     const halfFov = imgFov * 0.5;
     const candidates = Array.isArray(props.solarObjects) && props.solarObjects.length > 0
         ? props.solarObjects
@@ -635,13 +632,10 @@ const fovSolarBodies = computed(() => {
 
         const bRa = Number(body.ra);
         const bDec = Number(body.dec);
-        let dRa = bRa - centerRa;
-        if (dRa > 180) dRa -= 360;
-        if (dRa < -180) dRa += 360;
-        const dDec = bDec - centerDec;
-
-        const dxDeg = -dRa * cosDec;
-        const dyDeg = -dDec;
+        const std = projectTan(bRa, bDec, centerRa, centerDec);
+        if (!std) continue;
+        const dxDeg = -std.xi;
+        const dyDeg = -std.eta;
         const bodyRadDeg = Math.max(0.02, Number(body.angular_diameter_deg || 0) * 0.5);
         if (Math.abs(dxDeg) > halfFov + bodyRadDeg || Math.abs(dyDeg) > halfFov + bodyRadDeg) {
             continue;
@@ -714,7 +708,9 @@ const onSolarBodyClick = (marker) => {
 // --- SENSOR RECTANGLE STYLE ---
 const sensorStyle = computed(() => {
     const sFov = systemSensorFov.value;
-    const baseFov = localFov.value || props.object?.image_fov || defaultImageFov.value;
+    // Scale against the FOV of the image actually on screen (survey JPEG or atlas
+    // preview), not the pending localFov, so the box never desyncs from the photo.
+    const baseFov = effectiveDisplayFov.value;
 
     if (sFov.w <= 0 || baseFov <= 0.001) return { display: 'none' };
 
@@ -727,7 +723,7 @@ const sensorStyle = computed(() => {
         position: 'absolute',
         top: `calc(50% + ${offsetY.value}px)`,
         left: `calc(50% + ${offsetX.value}px)`,
-        transform: `translate(-50%, -50%) rotate(${rotation.value}deg)`,
+        transform: `translate(-50%, -50%) rotate(${Number(rotation.value) || 0}deg)`,
         border: '2px solid #ef4444',
         boxShadow: '0 0 12px rgba(239, 68, 68, 0.5)',
         cursor: 'move',
@@ -737,7 +733,7 @@ const sensorStyle = computed(() => {
 });
 
 const activeComparisonRectangles = computed(() => {
-    const baseFov = localFov.value || props.object?.image_fov || defaultImageFov.value;
+    const baseFov = effectiveDisplayFov.value;
     if (baseFov <= 0.001) return [];
 
     return availableComparisonProfiles.value
@@ -753,7 +749,7 @@ const activeComparisonRectangles = computed(() => {
                     position: 'absolute',
                     top: `calc(50% + ${offsetY.value}px)`,
                     left: `calc(50% + ${offsetX.value}px)`,
-                    transform: `translate(-50%, -50%) rotate(${rotation.value}deg)`,
+                    transform: `translate(-50%, -50%) rotate(${Number(rotation.value) || 0}deg)`,
                     border: `2px dashed ${p.color.border}`,
                     boxShadow: `0 0 10px ${p.color.glow}`,
                     pointerEvents: 'none',
@@ -765,6 +761,12 @@ const activeComparisonRectangles = computed(() => {
 
 // --- ROTATION & DRAG LOGIC ---
 const rotation = ref(0);
+// A cleared <input type="number"> yields "", which "" + 1 would string-concatenate.
+const stepRotationDeg = (current, dir) => {
+    const base = Number(current);
+    const next = ((Number.isFinite(base) ? base : 0) + dir) % 360;
+    return next < 0 ? next + 360 : next;
+};
 let rotInterval = null;
 let rotTimeout = null;
 let isRestoringObjectState = false;
@@ -789,7 +791,7 @@ let customImageAbort = null;
 const startRotate = (dir) => {
     stopRotate();
     const update = () => {
-        rotation.value = (rotation.value + dir + 360) % 360;
+        rotation.value = stepRotationDeg(rotation.value, dir);
     };
     update();
     rotTimeout = setTimeout(() => {
@@ -881,15 +883,10 @@ const onSkyMapUpdateSensorCenter = (coords) => {
     const centerDec = parseFloat(
         props.object.center_dec !== undefined ? props.object.center_dec : props.object.dec
     );
-    let dRa = ra - centerRa;
-    if (dRa > 180) dRa -= 360;
-    if (dRa < -180) dRa += 360;
-    const dDec = dec - centerDec;
-
     const baseFov = effectiveDisplayFov.value || localFov.value || 1.0;
-    const cosDec = Math.max(Math.cos((centerDec * Math.PI) / 180), 0.01);
-    const angOffsetX = dRa * cosDec;
-    const angOffsetY = dDec;
+    const std = projectTan(ra, dec, centerRa, centerDec);
+    const angOffsetX = std ? std.xi : Infinity;
+    const angOffsetY = std ? std.eta : Infinity;
 
     if (
         wrapperSize.value > 0 &&
@@ -999,7 +996,7 @@ const onSkyMapFramePosition = (payload) => {
         dec,
         constellation: payload.constellation || '',
         fov: localFov.value,
-        rotation: rotation.value,
+        rotation: Number(rotation.value) || 0,
         cachedImages: payload.cachedImages || null
     });
 
@@ -1015,7 +1012,7 @@ const onWheel = (e) => {
     if (e.shiftKey) {
         // Shift + Wheel rotates sensor
         const dir = e.deltaY < 0 ? 2 : -2;
-        rotation.value = (rotation.value + dir + 360) % 360;
+        rotation.value = stepRotationDeg(rotation.value, dir);
         return;
     }
     if (e.deltaY < 0) {
@@ -1121,14 +1118,9 @@ const getCurrentCenterCoordinates = () => {
 
     const { ra: centerRa, dec: centerDec } = getEffectiveObjectFrameCenter();
 
-    const decOffset = -(offsetY.value * pxToDeg);
-    const cosDec = Math.max(Math.cos(centerDec * Math.PI / 180), 0.01);
-    const raOffset = -(offsetX.value * pxToDeg) / cosDec;
-
-    return {
-        ra: centerRa + raOffset,
-        dec: centerDec + decOffset
-    };
+    // Screen offsets are tangent-plane offsets (East left, North up). Deprojecting
+    // through TAN wraps RA into [0, 360) and keeps Dec valid when panning over a pole.
+    return deprojectTan(-(offsetX.value * pxToDeg), -(offsetY.value * pxToDeg), centerRa, centerDec);
 };
 
 const currentSensorCenter = computed(() => {
@@ -1342,7 +1334,7 @@ const updateImage = async (explicitRes = null) => {
                 image_resolution: savedRes,
                 offset_x_pct: 0,
                 offset_y_pct: 0,
-                rotation: rotation.value
+                rotation: Number(rotation.value) || 0
             });
         } else {
             let errDetail = `Server returned HTTP ${res.status}`;
@@ -1392,7 +1384,7 @@ const sendToNina = async () => {
             body: JSON.stringify({
                 ra: coords.ra,
                 dec: coords.dec,
-                rotation: rotation.value || 0.0
+                rotation: Number(rotation.value) || 0.0
             })
         });
         if (res.ok) {

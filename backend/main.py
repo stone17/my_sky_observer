@@ -209,7 +209,7 @@ def get_profiles():
     return profiles
 
 
-@app.post("/api/profiles/{name}")
+@app.post("/api/profiles/{name:path}")
 async def save_profile(name: str, request: Request):
     data = await request.json()
     if "catalogs" in data:
@@ -220,7 +220,7 @@ async def save_profile(name: str, request: Request):
     return {"status": "saved"}
 
 
-@app.delete("/api/profiles/{name}")
+@app.delete("/api/profiles/{name:path}")
 def delete_profile(name: str):
     settings = load_settings()
     if "profiles" in settings and name in settings["profiles"]:

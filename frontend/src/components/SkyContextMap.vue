@@ -62,6 +62,7 @@ import {
     pruneUserPhotoCache
 } from '../utils/userPhotoMipCache.js';
 import ObservingDateConsole from './ObservingDateConsole.vue';
+import { pushKeyLayer } from '../utils/keyboardLayers.js';
 
 const props = defineProps({
     object: { type: Object, default: null },
@@ -5710,10 +5711,15 @@ const onTouchEnd = (e) => {
     }
 };
 
+let releaseKeyLayer = null;
+
+// Shift tracking must work even while a modal is stacked above the map.
+const onShiftKeyDown = (e) => {
+    if (e.key === 'Shift') isShiftHeld.value = true;
+};
+
 const onKeyDown = (e) => {
-    if (e.key === 'Shift') {
-        isShiftHeld.value = true;
-    } else if (e.key === 'Escape') {
+    if (e.key === 'Escape') {
         if (aligningDraft.value) {
             cancelInteractivePhotoAlignment();
             return;
@@ -5936,7 +5942,8 @@ watch(userImagesVersion, () => {
 });
 
 onMounted(async () => {
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onShiftKeyDown);
+    releaseKeyLayer = pushKeyLayer(onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', refreshCanvasRect, { passive: true });
@@ -5987,7 +5994,9 @@ onUnmounted(() => {
     if (!suppressUnmountSync && isFovDetached.value) {
         emitSensorCenterIfChanged();
     }
-    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('keydown', onShiftKeyDown);
+    if (releaseKeyLayer) releaseKeyLayer();
+    releaseKeyLayer = null;
     window.removeEventListener('keyup', onKeyUp);
     window.removeEventListener('blur', onWindowBlur);
     window.removeEventListener('resize', refreshCanvasRect);

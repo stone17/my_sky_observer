@@ -18,6 +18,52 @@ from PIL import Image
 
 from .models import AltitudePoint, Camera, Location, Telescope
 
+# JPL Horizons always uses English month abbreviations. strftime("%b") / strptime
+# depend on the process LC_TIME (pywebview/GTK/WinForms may switch it to e.g. German
+# "Dez"), so month names are mapped explicitly.
+_HORIZONS_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_HORIZONS_MONTH_INDEX = {m.lower(): i + 1 for i, m in enumerate(_HORIZONS_MONTHS)}
+_HORIZONS_TIME_RE = re.compile(
+    r"^\s*(\d{4})-([A-Za-z]{3})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?"
+)
+
+
+def format_horizons_time(dt: datetime) -> str:
+    """UTC "YYYY-Mon-DD HH:MM" with English month names (locale independent)."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return f"{dt.year:04d}-{_HORIZONS_MONTHS[dt.month - 1]}-{dt.day:02d} {dt.hour:02d}:{dt.minute:02d}"
+
+
+def parse_horizons_time(text: str) -> datetime:
+    """Parse Horizons "YYYY-Mon-DD HH:MM[:SS[.fff]]" (UTC) without using the locale."""
+    m = _HORIZONS_TIME_RE.match(text or "")
+    if not m:
+        raise ValueError(f"Unrecognised Horizons time: {text!r}")
+    month = _HORIZONS_MONTH_INDEX.get(m.group(2).lower())
+    if month is None:
+        raise ValueError(f"Unrecognised Horizons month in {text!r}")
+    return datetime(
+        int(m.group(1)), month, int(m.group(3)),
+        int(m.group(4) or 0), int(m.group(5) or 0), int(m.group(6) or 0),
+        tzinfo=timezone.utc,
+    )
+
+
+def parse_user_time_to_utc(raw: str) -> datetime:
+    """Parse "YYYY-MM-DD", "YYYY-MM-DD HH:MM" or ISO-8601 into a naive UTC datetime.
+    Timestamps with an offset are converted to UTC; naive ones are taken as UTC."""
+    raw = raw.strip()
+    if "T" in raw:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    elif len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+        dt = datetime.strptime(raw, "%Y-%m-%d")
+    else:
+        dt = datetime.strptime(raw, "%Y-%m-%d %H:%M")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
 # Prevent Astropy from blocking on remote IERS-A downloads or raising ValueError
 # when offline at a dark-sky site or planning future observing dates (>30 days out).
 iers.conf.auto_max_age = None
@@ -1101,27 +1147,16 @@ class AstroCalculator:
         url = "https://ssd.jpl.nasa.gov/api/horizons.api"
 
         def format_jpl_time(t_input: str) -> str:
-            raw = t_input.strip()
             try:
-                if "T" in raw:
-                    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                elif len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
-                    dt = datetime.strptime(raw, "%Y-%m-%d")
-                else:
-                    dt = datetime.strptime(raw, "%Y-%m-%d %H:%M")
-                return dt.strftime("%Y-%b-%d %H:%M")
-            except Exception:
-                return raw
+                return format_horizons_time(parse_user_time_to_utc(t_input))
+            except Exception as exc:
+                raise ValueError(f"Invalid ephemeris time {t_input!r}: {exc}") from exc
 
         start_jpl = format_jpl_time(start_time_str)
         stop_jpl = format_jpl_time(stop_time_str)
         if start_jpl == stop_jpl:
             # Ensure non-zero interval when user picks same start/stop calendar date
-            try:
-                dt0 = datetime.strptime(start_jpl, "%Y-%b-%d %H:%M")
-                stop_jpl = (dt0 + timedelta(days=1)).strftime("%Y-%b-%d %H:%M")
-            except Exception:
-                pass
+            stop_jpl = format_horizons_time(parse_horizons_time(start_jpl) + timedelta(days=1))
 
         base_cmd = command.strip() if command.strip() else object_name.strip()
         step_h = max(1, int(step_hours))
@@ -1215,9 +1250,7 @@ class AstroCalculator:
                 continue
 
             try:
-                dt = datetime.strptime(t_str, "%Y-%b-%d %H:%M").replace(
-                    tzinfo=timezone.utc
-                )
+                dt = parse_horizons_time(t_str)
                 ra_deg = round(float(ra_str) % 360.0, 5)
                 dec_deg = round(float(dec_str), 5)
 
@@ -1241,7 +1274,7 @@ class AstroCalculator:
 
                 points.append({
                     "time": dt.isoformat(),
-                    "display_time": dt.strftime("%b %d %H:%M UT"),
+                    "display_time": f"{_HORIZONS_MONTHS[dt.month - 1]} {dt.day:02d} {dt.hour:02d}:{dt.minute:02d} UT",
                     "ra": ra_deg,
                     "dec": dec_deg,
                     "mag": mag_val,

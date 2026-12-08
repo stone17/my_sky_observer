@@ -5,6 +5,17 @@ import sys
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
+
+def wrap_delta_ra_rad(dra):
+    """Wrap an RA difference (radians, scalar or array) into [-pi, pi) so objects
+    straddling RA = 0h/24h are seen as neighbours, not ~360 deg apart."""
+    return (np.asarray(dra) + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def wrap_delta_ra_deg(dra):
+    """Degrees variant of wrap_delta_ra_rad: result in [-180, 180)."""
+    return (np.asarray(dra) + 180.0) % 360.0 - 180.0
+
 CATALOG_PRIORITY = {
     'MESSIER': 1,
     'NGC': 2,
@@ -242,7 +253,7 @@ class CatalogManager:
         is_messier = [bool(re.match(r'^M\s+\d+$', nid)) for nid in norm_ids]
 
         def ang_dist_arcmin(i: int, j: int) -> float:
-            dra = (ras_rad[i] - ras_rad[j]) * 0.5 * (cos_dec[i] + cos_dec[j])
+            dra = wrap_delta_ra_rad(ras_rad[i] - ras_rad[j]) * 0.5 * (cos_dec[i] + cos_dec[j])
             ddec = decs_rad[i] - decs_rad[j]
             return float(np.degrees(np.hypot(dra, ddec)) * 60.0)
 
@@ -289,7 +300,7 @@ class CatalogManager:
         # 2. Coordinate proximity & embedded sub-object collation (anchored to cluster root `ri`)
         for i in range(n):
             ri = find(i)
-            dra = (ras_rad[i + 1:] - ras_rad[ri]) * cos_dec[ri]
+            dra = wrap_delta_ra_rad(ras_rad[i + 1:] - ras_rad[ri]) * cos_dec[ri]
             ddec = decs_rad[i + 1:] - decs_rad[ri]
             dists = np.degrees(np.hypot(dra, ddec)) * 60.0
             radius_ri = max(6.0, min(float(maj_arr[ri]) * 0.45, 32.0))
@@ -377,7 +388,7 @@ class CatalogManager:
                 # Check angular separation against primary and already placed sub-objects
                 too_close = False
                 for p_ra, p_dec in placed_coords:
-                    dra = (r_ra - p_ra) * np.cos(np.radians(0.5 * (r_dec + p_dec)))
+                    dra = wrap_delta_ra_deg(r_ra - p_ra) * np.cos(np.radians(0.5 * (r_dec + p_dec)))
                     ddec = r_dec - p_dec
                     if np.hypot(dra, ddec) * 60.0 <= 0.35:
                         too_close = True

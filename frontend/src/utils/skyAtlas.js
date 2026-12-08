@@ -1,4 +1,8 @@
 import { ref, shallowRef } from 'vue';
+import { angularSeparationDeg, makeTangentBasis } from './gnomonic.js';
+
+// Re-exported for existing importers (SkyContextMap.vue, userSkyImages.js).
+export { makeTangentBasis };
 
 const DEG2RAD = Math.PI / 180.0;
 const RAD2DEG = 180.0 / Math.PI;
@@ -110,49 +114,6 @@ const normalizeTargetKey = (name) => {
         .trim()
         .toUpperCase()
         .replace(/[\s_-]+/g, '');
-};
-
-const angularSeparationDeg = (ra1, dec1, ra2, dec2) => {
-    const a1 = ra1 * DEG2RAD;
-    const d1 = dec1 * DEG2RAD;
-    const a2 = ra2 * DEG2RAD;
-    const d2 = dec2 * DEG2RAD;
-    const cosC =
-        Math.sin(d1) * Math.sin(d2) +
-        Math.cos(d1) * Math.cos(d2) * Math.cos(a2 - a1);
-    return Math.acos(Math.max(-1.0, Math.min(1.0, cosC))) * RAD2DEG;
-};
-
-/**
- * Orthonormal gnomonic tangent basis [T, E, N] matching backend/sky_atlas.py:_make_tangent_basis
- * bit-for-bit, including exact North (+90) and South (-90) celestial poles.
- */
-export const makeTangentBasis = (raDeg, decDeg) => {
-    if (decDeg >= 89.9999) {
-        return {
-            tx: 0.0, ty: 0.0, tz: 1.0,
-            ex: 0.0, ey: 1.0, ez: 0.0,
-            nx: -1.0, ny: 0.0, nz: 0.0
-        };
-    }
-    if (decDeg <= -89.9999) {
-        return {
-            tx: 0.0, ty: 0.0, tz: -1.0,
-            ex: 0.0, ey: 1.0, ez: 0.0,
-            nx: 1.0, ny: 0.0, nz: 0.0
-        };
-    }
-    const a = raDeg * DEG2RAD;
-    const d = decDeg * DEG2RAD;
-    const sa = Math.sin(a);
-    const ca = Math.cos(a);
-    const sd = Math.sin(d);
-    const cd = Math.cos(d);
-    return {
-        tx: cd * ca, ty: cd * sa, tz: sd,
-        ex: -sa, ey: ca, ez: 0.0,
-        nx: -sd * ca, ny: -sd * sa, nz: cd
-    };
 };
 
 const disposeSheetRecord = (rec) => {

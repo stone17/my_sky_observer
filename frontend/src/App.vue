@@ -2170,6 +2170,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+    if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+    }
     window.removeEventListener('beforeunload', flushPendingSave);
     window.removeEventListener('pagehide', flushPendingSave);
     if (liveObsClockTimer) {
