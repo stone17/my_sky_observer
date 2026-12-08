@@ -12,6 +12,7 @@ import {
     userSkyImages,
     mappedUserSkyImages,
     isLoadingUserImages,
+    userImagesScanLabel,
     ensureUserImagesLoaded,
     refreshUserImages,
     setUserImagesFolderPath,
@@ -470,7 +471,7 @@ onUnmounted(releaseKeyLayer);
                                 @click="handlePickFolder"
                                 title="Open native OS folder picker (falls back to browser folder picker if remote)"
                             >
-                                📁 {{ isLoadingUserImages ? 'Scanning…' : 'Select Folder…' }}
+                                📁 {{ isLoadingUserImages ? userImagesScanLabel : 'Select Folder…' }}
                             </button>
                             <button
                                 type="button"
@@ -797,7 +798,10 @@ onUnmounted(releaseKeyLayer);
                             </div>
                         </div>
 
-                        <div v-if="userSkyImages.length === 0" class="empty-note">
+                        <div v-if="isLoadingUserImages && userSkyImages.length === 0" class="empty-note" aria-live="polite">
+                            {{ userImagesScanLabel }} First scans convert FITS/TIFF files to previews; later scans reuse them.
+                        </div>
+                        <div v-else-if="userSkyImages.length === 0" class="empty-note">
                             No user photo folder loaded yet. Select a folder above to project your astrophotography onto the Sky Map.
                         </div>
                         <div v-else-if="listedUserImages.length === 0" class="empty-note">

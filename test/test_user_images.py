@@ -1041,3 +1041,40 @@ def test_user_images_folder_falls_back_to_operator_env(tmp_path, monkeypatch):
         body = client.get("/api/user-images").json()
     assert body["folder"] == str(folder)
     assert [img["filename"] for img in body["images"]] == ["m31.png"]
+
+
+def test_scan_progress_and_header_only_fits_rescan(tmp_path, monkeypatch):
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    Image.new("RGB", (64, 48)).save(folder / "a.png")
+    fits.PrimaryHDU(np.random.rand(30, 40).astype(np.float32)).writeto(folder / "b.fits")
+    mgr = UserImageManager(
+        cache_dir=str(tmp_path / "cache"), overrides_file=str(tmp_path / "ov.json")
+    )
+    assert mgr.get_scan_progress()["active"] is False
+
+    seen = []
+    real_inspect = mgr._inspect_and_prepare_file
+
+    def spy(**kw):
+        seen.append(mgr.get_scan_progress())
+        return real_inspect(**kw)
+
+    monkeypatch.setattr(mgr, "_inspect_and_prepare_file", spy)
+    images = mgr.scan_folder(str(folder), {}, True)["images"]
+    assert [p["current"] for p in seen] == [1, 2]
+    assert all(p["active"] and p["total"] == 2 for p in seen)
+    assert mgr.get_scan_progress() == {"active": False, "current": 2, "total": 2}
+    fits_item = next(i for i in images if i["filename"] == "b.fits")
+    assert (fits_item["width_px"], fits_item["height_px"]) == (40, 30)
+
+    # Rescan with the preview already on disk must not read the FITS pixel data.
+    from astropy.io.fits.hdu.image import _ImageBaseHDU
+
+    def no_data(self):
+        raise AssertionError("pixel data read although preview is cached")
+
+    monkeypatch.setattr(_ImageBaseHDU, "data", property(no_data))
+    again = mgr.scan_folder(str(folder), {}, True)["images"]
+    fits_again = next(i for i in again if i["filename"] == "b.fits")
+    assert (fits_again["width_px"], fits_again["height_px"]) == (40, 30)

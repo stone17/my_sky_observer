@@ -1060,6 +1060,11 @@ class UserImageManager:
         ]
         self._scan_cache: Dict[str, dict] = {}
         self._id_to_file_record: Dict[str, dict] = {}
+        # Polled by the UI while a scan runs ("Scanning 12 of 140...").
+        self._scan_progress = {"active": False, "current": 0, "total": 0}
+
+    def get_scan_progress(self) -> dict:
+        return dict(self._scan_progress)
 
     @property
     def preview_dir(self) -> str:
@@ -1167,24 +1172,26 @@ class UserImageManager:
         if ext in FITS_EXTS:
             with fits.open(filepath, memmap=False) as hdul:
                 merged_hdr = fits.Header()
-                img_data = None
+                img_hdu = None
                 for hdu in hdul:
                     if hdu.header:
                         for card in hdu.header.cards:
                             if card.keyword and card.keyword not in ("", "COMMENT", "HISTORY"):
                                 merged_hdr[card.keyword] = card.value
-                    if img_data is None and hdu.data is not None and hdu.data.ndim >= 2:
-                        img_data = hdu.data
-                if img_data is None:
+                    # Image HDUs report their shape from the header, so the pixel data is
+                    # only read when a preview actually has to be (re)built.
+                    if img_hdu is None and hdu.is_image and len(hdu.shape or ()) >= 2:
+                        img_hdu = hdu
+                if img_hdu is None:
                     raise ValueError("FITS file contains no 2D/3D image HDU")
-                height_px = int(img_data.shape[-2])
-                width_px = int(img_data.shape[-1])
+                height_px = int(img_hdu.shape[-2])
+                width_px = int(img_hdu.shape[-1])
                 context["fits_header"] = merged_hdr
 
                 os.makedirs(self.preview_dir, exist_ok=True)
                 cand_preview = os.path.join(self.preview_dir, f"{image_id}.webp")
                 if not os.path.isfile(cand_preview):
-                    rgb_u8 = _astro_array_to_uint8_rgb(img_data)
+                    rgb_u8 = _astro_array_to_uint8_rgb(img_hdu.data)
                     # Standard bottom-up FITS orientation -> flipud so row 0 is y_fits = H
                     rgb_u8 = np.flipud(rgb_u8)
                     pil_im = Image.fromarray(rgb_u8, mode="RGB")
@@ -1314,7 +1321,35 @@ class UserImageManager:
         active_records: Dict[str, dict] = {}
         images_out: List[dict] = []
 
-        for fname, fpath, mtime_ns, fsize in entries_meta:
+        total = len(entries_meta)
+        self._scan_progress = {"active": True, "current": 0, "total": total}
+        try:
+            self._process_scanned_entries(
+                entries_meta, folder_abs, settings, overrides, errors, active_records, images_out
+            )
+        finally:
+            self._scan_progress = {"active": False, "current": total, "total": total}
+
+        self._id_to_file_record = active_records
+        return {
+            "folder": folder_abs,
+            "images": images_out,
+            "errors": errors,
+        }
+
+    def _process_scanned_entries(
+        self,
+        entries_meta: List[Tuple[str, str, int, int]],
+        folder_abs: str,
+        settings: Optional[dict],
+        overrides: Dict[str, dict],
+        errors: List[str],
+        active_records: Dict[str, dict],
+        images_out: List[dict],
+    ) -> None:
+        total = len(entries_meta)
+        for index, (fname, fpath, mtime_ns, fsize) in enumerate(entries_meta, start=1):
+            self._scan_progress = {"active": True, "current": index, "total": total}
             img_id = self.make_image_id(folder_abs, fname, mtime_ns, fsize)
             cached_rec = self._scan_cache.get(img_id)
             if cached_rec is None or not os.path.isfile(cached_rec.get("serve_path", "")):
@@ -1386,13 +1421,6 @@ class UserImageManager:
                 "override_key": ov_key,
             }
             images_out.append(public_item)
-
-        self._id_to_file_record = active_records
-        return {
-            "folder": folder_abs,
-            "images": images_out,
-            "errors": errors,
-        }
 
     def resolve_served_image_path(self, image_id: str, configured_folder: str) -> Optional[str]:
         """Strictly resolve an active scanned image_id to its validated disk or preview path."""

@@ -1,4 +1,4 @@
-import { ref, shallowRef, watch } from 'vue';
+import { ref, shallowRef, watch, computed } from 'vue';
 import { makeTangentBasis } from './skyAtlas.js';
 import { forgetCachedImage } from './imageElementCache.js';
 import { getSkyPatchId } from './skyPatches.js';
@@ -69,6 +69,42 @@ export const userImagesSourceMode = ref('local'); // 'local' | 'browser'
 export const userSkyImages = shallowRef([]);
 export const mappedUserSkyImages = shallowRef([]);
 export const isLoadingUserImages = ref(false);
+// { current, total } while a folder scan is running; null otherwise.
+export const userImagesScanProgress = ref(null);
+export const userImagesScanLabel = computed(() => {
+    const p = userImagesScanProgress.value;
+    return p && p.total > 0 ? `Scanning ${p.current} of ${p.total}…` : 'Scanning…';
+});
+
+// Server scans run inside one request, so their progress is polled separately.
+// Browser-folder loads update userImagesScanProgress directly.
+let scanProgressTimer = null;
+const pollServerScanProgress = async () => {
+    scanProgressTimer = null;
+    try {
+        const resp = await fetch('/api/user-images/scan-progress');
+        if (resp.ok) {
+            const data = await resp.json();
+            if (isLoadingUserImages.value && data.active && data.total > 0) {
+                userImagesScanProgress.value = { current: data.current, total: data.total };
+            }
+        }
+    } catch {
+        // Progress is cosmetic; ignore probe errors
+    }
+    if (isLoadingUserImages.value) {
+        scanProgressTimer = setTimeout(pollServerScanProgress, 700);
+    }
+};
+watch(isLoadingUserImages, (loading) => {
+    if (scanProgressTimer) clearTimeout(scanProgressTimer);
+    scanProgressTimer = null;
+    if (loading) {
+        scanProgressTimer = setTimeout(pollServerScanProgress, 400);
+    } else {
+        userImagesScanProgress.value = null;
+    }
+});
 export const userImagesVersion = ref(0);
 
 // --- Plate Solver Status & In-Flight Tracking ---
@@ -897,6 +933,7 @@ export const loadUserImagesFromBrowserFiles = async (fileList, settings = {}, ca
         const items = [];
 
         for (let idx = 0; idx < imageFiles.length; idx++) {
+            userImagesScanProgress.value = { current: idx + 1, total: imageFiles.length };
             const { file, name, ext, stem } = imageFiles[idx];
             const sc = sidecars.get(stem) || sidecars.get(name.toLowerCase()) || {};
             const ovKey = `browser::${folderLabel}::${name}`;

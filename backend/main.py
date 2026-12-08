@@ -729,6 +729,11 @@ async def get_user_sky_images(rescan: bool = False):
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.get("/api/user-images/scan-progress")
+async def get_user_sky_images_scan_progress():
+    return JSONResponse(content=user_image_manager.get_scan_progress())
+
+
 @app.post("/api/user-images/folder")
 async def set_user_sky_images_folder(request: Request):
     data = await request.json()

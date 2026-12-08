@@ -38,6 +38,7 @@ import {
     userSkyImages,
     mappedUserSkyImages,
     isLoadingUserImages,
+    userImagesScanLabel,
     ensureUserImagesLoaded,
     refreshUserImages,
     pickNativeUserImagesFolder,
@@ -1712,7 +1713,7 @@ const activeFiltersCount = computed(() => {
                                 :disabled="isLoadingUserImages"
                                 @click="handleQuickSelectUserFolder"
                             >
-                                <span>📁 {{ isLoadingUserImages ? 'Scanning…' : 'Select Folder…' }}</span>
+                                <span>📁 {{ isLoadingUserImages ? userImagesScanLabel : 'Select Folder…' }}</span>
                             </button>
                             <button
                                 type="button"
