@@ -18,7 +18,7 @@ import numpy as np
 from astropy.io import fits
 from PIL import Image
 
-from .config import SERVER_MODE, env_flag
+from .config import SERVER_MODE, env_flag, no_console_window_kwargs
 from .astap_download import MANAGED_ASTAP_DIR, find_star_database_dir
 from .skyshot_index_download import BUNDLED_SKYSHOT_DIR, DEFAULT_INDEX_ROOT
 from .user_images_service import (
@@ -431,6 +431,7 @@ class AstapCliSolver(PlateSolver):
                         text=True,
                         timeout=max(15, timeout_sec),
                         check=False,
+                        **no_console_window_kwargs(),
                     )
                 except subprocess.TimeoutExpired as exc:
                     raise ValueError(
@@ -733,6 +734,7 @@ class SkyshotCliSolver(PlateSolver):
                         text=True,
                         timeout=max(15, timeout_sec),
                         check=False,
+                        **no_console_window_kwargs(),
                     )
                 except subprocess.TimeoutExpired as exc:
                     raise ValueError(

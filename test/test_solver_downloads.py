@@ -336,3 +336,43 @@ def test_astap_download_api(fake_sourceforge, monkeypatch):
         assert st["installed"] is True
         assert client.post("/api/user-images/astap/download").status_code == 400
         assert client.post("/api/user-images/astap/cancel").status_code == 200
+
+
+# --- no console window flashes on Windows --------------------------------------------
+
+
+def test_no_console_window_kwargs_only_on_windows(monkeypatch):
+    import backend.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod.sys, "platform", "win32")
+    assert cfg_mod.no_console_window_kwargs() == {"creationflags": 0x08000000}
+    monkeypatch.setattr(cfg_mod.sys, "platform", "linux")
+    assert cfg_mod.no_console_window_kwargs() == {}
+
+
+@pytest.mark.parametrize("solver_name", ["astap", "skyshot"])
+def test_solvers_launch_without_a_console_window(tmp_path, monkeypatch, solver_name):
+    marker = {"creationflags": 0x08000000}
+    monkeypatch.setattr(ps_mod, "no_console_window_kwargs", lambda: dict(marker))
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(kwargs.get("creationflags"))
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    monkeypatch.setattr(ps_mod.subprocess, "run", fake_run)
+    exe = tmp_path / "solver-bin"
+    exe.write_bytes(b"#!")
+    img = tmp_path / "m31.png"
+    Image.new("RGB", (60, 40)).save(img)
+    if solver_name == "astap":
+        solver, settings = ps_mod.AstapCliSolver(), {"plate_solver": {"astap_path": str(exe)}}
+    else:
+        index = tmp_path / "index"
+        index.mkdir()
+        (index / "manifest.json").write_text("{}")
+        solver = ps_mod.SkyshotCliSolver()
+        settings = {"plate_solver": {"skyshot_path": str(exe), "skyshot_index_path": str(index)}}
+    with pytest.raises(ValueError):
+        asyncio.run(solver.solve_file(str(img), 60, 40, settings=settings))
+    assert seen and all(flag == 0x08000000 for flag in seen)

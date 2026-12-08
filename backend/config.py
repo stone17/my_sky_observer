@@ -33,6 +33,16 @@ IS_FROZEN = bool(getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"))
 BUNDLED_TOOLS_DIR = os.path.join(APP_ROOT, "vendor")
 
 
+def no_console_window_kwargs() -> dict:
+    """subprocess kwargs that stop a console program (ASTAP, Skyshot, PowerShell) from
+    flashing up a console window when the windowed desktop app starts it on Windows."""
+    if sys.platform == "win32":
+        import subprocess
+
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def _resolve_dir(env_var: str, default: str) -> str:
     value = os.environ.get(env_var, "").strip()
     return os.path.abspath(os.path.expanduser(value)) if value else os.path.abspath(default)

@@ -22,7 +22,7 @@ import time
 from collections import deque
 from typing import Optional
 
-from .config import BUNDLED_TOOLS_DIR, IS_FROZEN, USER_DATA_DIR
+from .config import BUNDLED_TOOLS_DIR, IS_FROZEN, USER_DATA_DIR, no_console_window_kwargs
 from .embedded_python import self_python_command
 
 PRESET = "full"
@@ -282,9 +282,7 @@ class SkyshotIndexDownloader:
                 "--cache", cache,
                 "--dest", dest,
             ]
-            popen_kwargs = {}
-            if sys.platform == "win32":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            popen_kwargs = no_console_window_kwargs()
             self._proc = subprocess.Popen(
                 cmd,
                 cwd=root,

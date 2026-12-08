@@ -17,7 +17,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from PIL import Image
 
-from .config import CACHE_DIR, USER_DATA_DIR
+from .config import CACHE_DIR, USER_DATA_DIR, no_console_window_kwargs
 from .image_service import _get_sanitized_catalog_lookup, sanitize_cache_object_name
 
 DEG2RAD = math.pi / 180.0
@@ -1703,6 +1703,7 @@ def open_native_folder_dialog(initial_dir: str = "") -> dict:
                 text=True,
                 encoding="utf-8",
                 timeout=180,
+                **no_console_window_kwargs(),
             )
             if proc.returncode == 0:
                 chosen = (proc.stdout or "").strip()
