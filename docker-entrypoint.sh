@@ -17,6 +17,9 @@ if [ "$(id -u)" = "0" ]; then
             chown -R "$APP_UID:$APP_GID" "$dir"
         fi
     done
+    # setpriv keeps root's environment; point HOME at the app user's home so
+    # libraries like astropy don't try to use /root/.astropy.
+    export HOME=/home/mso USER=mso LOGNAME=mso
     exec setpriv --reuid="$APP_UID" --regid="$APP_GID" --init-groups -- "$@"
 fi
 
