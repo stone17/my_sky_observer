@@ -69,3 +69,26 @@ def test_wrap_delta_ra_across_zero():
     assert wrap_delta_ra_deg(359.9 - 0.1) == pytest.approx(-0.2)
     assert wrap_delta_ra_deg(0.1 - 359.9) == pytest.approx(0.2)
     assert float(wrap_delta_ra_rad(np.radians(359.95) - np.radians(0.05))) == pytest.approx(np.radians(-0.1))
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("NGC 0224", "NGC 224"),
+        ("ngc   7000", "NGC 7000"),
+        ("Melotte 22", "MEL 22"),
+        ("Trumpler 14", "TR 14"),
+        ("Hickson 44", "HCG 44"),
+        ("ACO 426", "ABELL 426"),
+        ("Collinder 399", "CR 399"),
+        ("Sh 2-155", "SH2-155"),
+        ("SH2-0155", "SH2-155"),
+        ("B033", "B 33"),
+        ("-", ""),
+        ("N/A", ""),
+    ],
+)
+def test_normalize_designation_matches_catalog_builder(raw, expected):
+    from backend.data_manager import CatalogManager
+
+    assert CatalogManager.normalize_designation(raw) == expected

@@ -19,7 +19,15 @@ import urllib.request
 from collections import defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 
+import sys
+
 import pandas as pd
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from backend.data_manager import CatalogManager  # noqa: E402
 
 NINA_BASE_URL = "https://raw.githubusercontent.com/isbeorn/nina/develop/NINA/Database/"
 NINA_MIGRATIONS = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
@@ -199,32 +207,8 @@ CURATED_COMMON_NAMES = {
 }
 
 
-def normalize_token(val: str) -> str:
-    """Canonical token normalization matching CatalogManager.normalize_designation."""
-    if not val or pd.isna(val):
-        return ""
-    s = str(val).strip()
-    if not s or s.lower() in ("n/a", "nan", "-"):
-        return ""
-    s = re.sub(r"\s+", " ", s).upper()
-    s = re.sub(r"^COLLINDER\s+", "CR ", s)
-    s = re.sub(r"^BERKELEY\s+", "BERK ", s)
-    s = re.sub(r"^RUPRECHT\s+", "RU ", s)
-    s = re.sub(r"^SH\s*2[\-\s]+", "SH2-", s)
-    s = re.sub(r"^BARNARD\s+", "B ", s)
-    s = re.sub(r"^CALDWELL\s+", "C ", s)
-    s = re.sub(r"^MELOTTE\s+", "MEL ", s)
-    s = re.sub(r"^TRUMPLER\s+", "TR ", s)
-    s = re.sub(r"^HICKSON\s+", "HCG ", s)
-    s = re.sub(r"^ACO\s+", "ABELL ", s)
-    # Strip leading zeros after prefix (e.g., NGC 0224 -> NGC 224, B033 -> B 33)
-    m = re.match(r"^(M|NGC|IC|C|B|CR|BERK|RU|ABELL|UGC|LBN|LDN|VDB|ARP|HCG|MEL|TR|STOCK|GUM|RCW|OU|CED|DWB)\s*0*(\d+[A-Z]*)$", s)
-    if m:
-        return f"{m.group(1)} {m.group(2)}"
-    m_sh = re.match(r"^SH2-\s*0*(\d+[A-Z]*)$", s)
-    if m_sh:
-        return f"SH2-{m_sh.group(1)}"
-    return s
+# Canonical designation normalisation shared with the running app.
+normalize_token = CatalogManager.normalize_designation
 
 
 def format_ra_string(ra_deg: float) -> str:
@@ -542,7 +526,8 @@ def generate_catalogs():
     }
 
     for dso in dso_rows:
-        dso_id, ra, dec, mag, sb, sizemin, sizemax, const, dsotype, dsoclass = dso
+        # Only the major axis is published (catalog "size" column holds a single value).
+        dso_id, ra, dec, mag, sb, _sizemin, sizemax, const, dsotype, dsoclass = dso
         if ra is None or dec is None:
             continue
 

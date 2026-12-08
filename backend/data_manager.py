@@ -37,6 +37,27 @@ CATALOG_PRIORITY = {
 }
 
 
+_DESIGNATION_PREFIX_ALIASES = [
+    (re.compile(pattern), repl)
+    for pattern, repl in (
+        (r"^COLLINDER\s+", "CR "),
+        (r"^BERKELEY\s+", "BERK "),
+        (r"^RUPRECHT\s+", "RU "),
+        (r"^SH\s*2[\-\s]+", "SH2-"),
+        (r"^BARNARD\s+", "B "),
+        (r"^CALDWELL\s+", "C "),
+        (r"^MELOTTE\s+", "MEL "),
+        (r"^TRUMPLER\s+", "TR "),
+        (r"^HICKSON\s+", "HCG "),
+        (r"^ACO\s+", "ABELL "),
+    )
+]
+_DESIGNATION_NUMBERED_RE = re.compile(
+    r"^(M|NGC|IC|C|B|CR|BERK|RU|ABELL|UGC|LBN|LDN|VDB|ARP|HCG|MEL|TR|STOCK|GUM|RCW|OU|CED|DWB)\s*0*(\d+[A-Z]*)$"
+)
+_DESIGNATION_SH2_RE = re.compile(r"^SH2-\s*0*(\d+[A-Z]*)$")
+
+
 class CatalogManager:
     """Handles loading and caching of astronomical catalog data."""
     _cache: Dict[str, pd.DataFrame] = {}
@@ -53,16 +74,20 @@ class CatalogManager:
         """Normalize a catalog designation or name token for canonical matching."""
         if pd.isna(val):
             return ""
+        # Single source of truth: scripts/update_catalogs.py imports this function.
         s = str(val).strip()
-        if not s or s.lower() in ('n/a', 'nan'):
+        if not s or s.lower() in ('n/a', 'nan', '-'):
             return ""
         s = re.sub(r'\s+', ' ', s).upper()
-        s = re.sub(r'^COLLINDER\s+', 'CR ', s)
-        s = re.sub(r'^BERKELEY\s+', 'BERK ', s)
-        s = re.sub(r'^RUPRECHT\s+', 'RU ', s)
-        s = re.sub(r'^SH\s*2[\-\s]+', 'SH2-', s)
-        s = re.sub(r'^CALDWELL\s+', 'C ', s)
-        s = re.sub(r'^BARNARD\s+', 'B ', s)
+        for pattern, repl in _DESIGNATION_PREFIX_ALIASES:
+            s = pattern.sub(repl, s)
+        # Strip leading zeros after the prefix (NGC 0224 -> NGC 224, B033 -> B 33)
+        m = _DESIGNATION_NUMBERED_RE.match(s)
+        if m:
+            return f"{m.group(1)} {m.group(2)}"
+        m_sh = _DESIGNATION_SH2_RE.match(s)
+        if m_sh:
+            return f"SH2-{m_sh.group(1)}"
         return s
 
     @staticmethod

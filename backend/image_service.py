@@ -438,6 +438,8 @@ def get_cache_status_info(
             "setup_count": 0,
             "setup_size_mb": 0,
             "setup_hash": setup_hash or "",
+            "previews_count": 0,
+            "previews_size_mb": 0,
         }
     total_size = 0
     count = 0
@@ -462,22 +464,44 @@ def get_cache_status_info(
         except ValueError:
             pass
 
+    previews_count, previews_size = _dir_file_stats(os.path.join(cache_dir, "_user_sky_previews"))
+
     return {
         "size_mb": round(total_size / (1024 * 1024), 2),
         "count": count,
         "setup_count": setup_count,
         "setup_size_mb": round(setup_size / (1024 * 1024), 2),
         "setup_hash": setup_hash or "",
+        # User-photo WebP previews are reported separately (not survey images).
+        "previews_count": previews_count,
+        "previews_size_mb": round(previews_size / (1024 * 1024), 2),
     }
 
 
-def purge_image_cache(cache_dir: str = CACHE_DIR, include_atlas: bool = False) -> dict:
+def _dir_file_stats(path: str) -> Tuple[int, int]:
+    count = size = 0
+    if os.path.isdir(path):
+        for entry in os.scandir(path):
+            if entry.is_file(follow_symlinks=False):
+                count += 1
+                size += entry.stat(follow_symlinks=False).st_size
+    return count, size
+
+
+def purge_image_cache(
+    cache_dir: str = CACHE_DIR, include_atlas: bool = False, include_previews: bool = False
+) -> dict:
     if os.path.exists(cache_dir):
-        if include_atlas:
+        if include_atlas and include_previews:
             shutil.rmtree(cache_dir)
         else:
+            keep = set()
+            if not include_atlas:
+                keep.add("_sky_atlas")
+            if not include_previews:
+                keep.add("_user_sky_previews")
             for entry in os.listdir(cache_dir):
-                if entry in ("_sky_atlas", "_user_sky_previews"):
+                if entry in keep:
                     continue
                 try:
                     target = resolve_safe_cache_path(cache_dir, entry)

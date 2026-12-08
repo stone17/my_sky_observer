@@ -137,111 +137,6 @@ export const OBJECT_TYPE_META = {
     }
 };
 
-export const CATALOG_META = {
-    messier: {
-        label: 'Messier',
-        code: 'M',
-        subtitle: '110 Classic Deep-Sky Showcase Targets',
-        category: 'Core'
-    },
-    caldwell: {
-        label: 'Caldwell',
-        code: 'C',
-        subtitle: '109 Showcase Deep-Sky Objects by Patrick Moore',
-        category: 'Core'
-    },
-    ngc: {
-        label: 'NGC',
-        code: 'NGC',
-        subtitle: 'New General Catalogue of Nebulae & Clusters',
-        category: 'Core'
-    },
-    ic: {
-        label: 'IC',
-        code: 'IC',
-        subtitle: 'Index Catalogue (Supplement to NGC)',
-        category: 'Core'
-    },
-    sharpless: {
-        label: 'Sharpless',
-        code: 'Sh2',
-        subtitle: '313 H II Emission Nebulae Catalog',
-        category: 'Nebulae'
-    },
-    lbn: {
-        label: 'Lynds Bright (LBN)',
-        code: 'LBN',
-        subtitle: 'Lynds Catalogue of Bright Emission & Reflection Nebulae',
-        category: 'Nebulae'
-    },
-    ldn: {
-        label: 'Lynds Dark (LDN)',
-        code: 'LDN',
-        subtitle: 'Lynds Catalogue of Dark Molecular Dust Nebulae',
-        category: 'Nebulae'
-    },
-    barnard: {
-        label: 'Barnard',
-        code: 'B',
-        subtitle: '349 Dark Markings & Absorption Nebulae',
-        category: 'Nebulae'
-    },
-    vdb: {
-        label: 'van den Bergh (vdB)',
-        code: 'vdB',
-        subtitle: 'Reflection Nebulae Catalogue',
-        category: 'Nebulae'
-    },
-    pk: {
-        label: 'Perek–Kohoutek',
-        code: 'PK',
-        subtitle: 'Galactic Planetary Nebulae',
-        category: 'Nebulae'
-    },
-    abell: {
-        label: 'Abell',
-        code: 'Abell',
-        subtitle: 'Planetary Nebulae & Rich Galaxy Clusters',
-        category: 'Nebulae & Galaxies'
-    },
-    chandra_snr: {
-        label: 'Chandra SNR',
-        code: 'SNR',
-        subtitle: 'Galactic Supernova Remnants',
-        category: 'Nebulae'
-    },
-    collinder: {
-        label: 'Collinder',
-        code: 'Cr',
-        subtitle: 'Open Star Clusters & Associations',
-        category: 'Clusters'
-    },
-    berkeley: {
-        label: 'Berkeley',
-        code: 'Be',
-        subtitle: 'Distant Open Star Clusters',
-        category: 'Clusters'
-    },
-    ruprecht: {
-        label: 'Ruprecht',
-        code: 'Ru',
-        subtitle: 'Southern & Milky Way Open Clusters',
-        category: 'Clusters'
-    },
-    ugc: {
-        label: 'Uppsala (UGC)',
-        code: 'UGC',
-        subtitle: 'Northern Hemisphere Galaxies',
-        category: 'Galaxies'
-    },
-    others: {
-        label: 'Other Catalogs',
-        code: 'Misc',
-        subtitle: 'Arp, Hickson, RCW, Gum, Melotte, Trumpler, Ou & more',
-        category: 'Mixed'
-    }
-};
-
 export function getObjectTypeLabel(typeCode) {
     if (!typeCode) return 'Unknown';
     return OBJECT_TYPE_META[typeCode]?.label || typeCode;
@@ -260,17 +155,6 @@ export function getObjectTypeIcon(typeCode) {
 export function getObjectTypeDescription(typeCode) {
     if (!typeCode) return '';
     return OBJECT_TYPE_META[typeCode]?.description || typeCode;
-}
-
-export function getCatalogMeta(catalogKey) {
-    if (!catalogKey) return { label: '', code: '', subtitle: '' };
-    const key = catalogKey.toLowerCase();
-    return CATALOG_META[key] || {
-        label: catalogKey.toUpperCase(),
-        code: catalogKey.toUpperCase(),
-        subtitle: 'Astronomical Object Catalog',
-        category: 'Custom'
-    };
 }
 
 export function formatMagnitude(mag) {

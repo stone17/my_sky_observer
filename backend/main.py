@@ -22,6 +22,7 @@ from .config import (
     USER_DATA_DIR,
     ServerModeRestrictionError,
     enforce_server_mode_restrictions,
+    default_section,
     get_resource_path,
     invalidate_settings_cache,
     load_ephemerides,
@@ -431,31 +432,31 @@ async def start_background_downloads(request: Request):
     focal_length = float(
         qp.get(
             "focal_length",
-            body.get("focal_length", base.get("telescope", {}).get("focal_length", 400)),
+            body.get("focal_length", base.get("telescope", {}).get("focal_length", default_section("telescope").get("focal_length"))),
         )
     )
     sensor_width = float(
         qp.get(
             "sensor_width",
-            body.get("sensor_width", base.get("camera", {}).get("sensor_width", 23.5)),
+            body.get("sensor_width", base.get("camera", {}).get("sensor_width", default_section("camera").get("sensor_width"))),
         )
     )
     sensor_height = float(
         qp.get(
             "sensor_height",
-            body.get("sensor_height", base.get("camera", {}).get("sensor_height", 15.6)),
+            body.get("sensor_height", base.get("camera", {}).get("sensor_height", default_section("camera").get("sensor_height"))),
         )
     )
     latitude = float(
         qp.get(
             "latitude",
-            body.get("latitude", base.get("location", {}).get("latitude", 52.0)),
+            body.get("latitude", base.get("location", {}).get("latitude", default_section("location").get("latitude"))),
         )
     )
     longitude = float(
         qp.get(
             "longitude",
-            body.get("longitude", base.get("location", {}).get("longitude", 10.0)),
+            body.get("longitude", base.get("location", {}).get("longitude", default_section("location").get("longitude"))),
         )
     )
     sort_key = str(
@@ -540,9 +541,9 @@ def get_cache_status(setup_hash: str = ""):
     if not effective_hash:
         try:
             settings = load_settings()
-            telescope = Telescope(**settings.get("telescope", {"focal_length": 400}))
+            telescope = Telescope(**settings.get("telescope") or default_section("telescope"))
             camera = Camera(
-                **settings.get("camera", {"sensor_width": 23.5, "sensor_height": 15.6})
+                **settings.get("camera") or default_section("camera")
             )
             fov_info = compute_fov_and_setup(telescope, camera, settings)
             effective_hash = fov_info["setup_hash"]
@@ -557,9 +558,9 @@ def get_cached_sky_images(setup_hash: str = ""):
     effective_hash = setup_hash.strip()
     fallback_fov = 1.0
     try:
-        telescope = Telescope(**settings.get("telescope", {"focal_length": 400}))
+        telescope = Telescope(**settings.get("telescope") or default_section("telescope"))
         camera = Camera(
-            **settings.get("camera", {"sensor_width": 23.5, "sensor_height": 15.6})
+            **settings.get("camera") or default_section("camera")
         )
         fov_info = compute_fov_and_setup(telescope, camera, settings)
         fallback_fov = float(fov_info.get("default_download_fov") or 1.0)
@@ -578,8 +579,8 @@ def get_cached_sky_images(setup_hash: str = ""):
 
 
 @app.post("/api/cache/purge")
-def purge_cache():
-    purge_image_cache(CACHE_DIR)
+def purge_cache(include_previews: bool = False):
+    purge_image_cache(CACHE_DIR, include_previews=include_previews)
     return {"status": "purged"}
 
 

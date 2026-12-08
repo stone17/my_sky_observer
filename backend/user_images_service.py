@@ -42,6 +42,9 @@ TIFF_EXTS = {".tif", ".tiff"}
 DIRECT_WEB_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 MAX_PREVIEW_DIM_PX = 2048
+# The preview cache is pruned (oldest first) beyond these limits.
+MAX_PREVIEW_FILES = 2000
+MAX_PREVIEW_BYTES = 2 * 1024 * 1024 * 1024
 # 8-bit PIL modes browsers display as-is (and that convert("RGB") maps faithfully)
 WEB_SAFE_PIL_MODES = ("RGB", "RGBA", "L", "LA", "P")
 MAX_SCANNED_IMAGES = 500
@@ -1188,6 +1191,7 @@ class UserImageManager:
                             Image.Resampling.LANCZOS,
                         )
                     pil_im.save(cand_preview, format="WEBP", quality=88)
+                    self.prune_preview_dir()
                 preview_path = cand_preview
         else:
             with Image.open(filepath) as im:
@@ -1221,6 +1225,7 @@ class UserImageManager:
                                 Image.Resampling.LANCZOS,
                             )
                         pil_im.save(cand_preview, format="WEBP", quality=88)
+                        self.prune_preview_dir()
                     preview_path = cand_preview
 
         extracted: Optional[dict] = None
@@ -1503,6 +1508,7 @@ class UserImageManager:
                             Image.Resampling.LANCZOS,
                         )
                     pil_im.save(preview_path, format="WEBP", quality=88)
+                    self.prune_preview_dir()
                 extracted = FitsWcsExtractor.extract_from_header(
                     merged_hdr, width_px, height_px, y_origin_bottom=True
                 )
@@ -1532,6 +1538,7 @@ class UserImageManager:
                             Image.Resampling.LANCZOS,
                         )
                     pil_im.save(preview_path, format="WEBP", quality=88)
+                    self.prune_preview_dir()
 
         if extracted is None:
             extracted = FilenameCatalogExtractor().extract(
@@ -1557,6 +1564,36 @@ class UserImageManager:
             "is_plate_solved": bool((extracted or {}).get("is_plate_solved", False)),
             "needs_review": bool((extracted or {}).get("needs_review", extracted is None)),
         }
+
+    def prune_preview_dir(
+        self, max_files: int = MAX_PREVIEW_FILES, max_bytes: int = MAX_PREVIEW_BYTES
+    ) -> int:
+        """Delete least-recently-modified previews beyond the count/size caps."""
+        try:
+            entries = [
+                e for e in os.scandir(self.preview_dir)
+                if e.is_file(follow_symlinks=False) and e.name.endswith(".webp")
+            ]
+        except FileNotFoundError:
+            return 0
+        except OSError as exc:
+            print(f"Could not scan preview cache {self.preview_dir}: {exc}")
+            return 0
+        stats = sorted(
+            ((e.path, e.stat(follow_symlinks=False)) for e in entries),
+            key=lambda item: item[1].st_mtime,
+        )
+        total = sum(st.st_size for _, st in stats)
+        removed = 0
+        while stats and (len(stats) > max_files or total > max_bytes):
+            path, st = stats.pop(0)
+            try:
+                os.remove(path)
+                total -= st.st_size
+                removed += 1
+            except OSError as exc:
+                print(f"Could not prune preview {path}: {exc}")
+        return removed
 
     def resolve_upload_preview_path(self, preview_id: str) -> Optional[str]:
         if not preview_id or not re.match(r"^up_[a-f0-9]{16,32}$", preview_id):

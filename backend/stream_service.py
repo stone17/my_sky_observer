@@ -16,6 +16,7 @@ from astropy.time import Time
 from fastapi import HTTPException, Request
 
 from .astro_utils import AstroCalculator
+from .config import default_section
 from .data_manager import CatalogManager
 from .image_service import (
     download_image,
@@ -676,19 +677,7 @@ def _resolve_single_object_sync(
         mag_val = 99
     obj["magnitude"] = mag_val
 
-    raw_maj = obj.get("maj_ax") or 0
-    try:
-        maj_val = round(float(raw_maj), 2)
-    except (TypeError, ValueError):
-        maj_val = 0
-    size_str = f"{maj_val}'"
-    raw_min = obj.get("min_ax") or 0
-    try:
-        min_val = round(float(raw_min), 2)
-    except (TypeError, ValueError):
-        min_val = 0
-    if min_val > 0:
-        size_str += f" x {min_val}'"
+    maj_val, size_str = _format_size_arcmin(obj)
     obj["maj_ax"] = maj_val
     obj["size_formatted"] = size_str
 
@@ -714,10 +703,10 @@ async def build_single_object_details(
     catalog_manager: CatalogManager = catalogs,
 ) -> dict:
     """Compute full object detail payload (graphs, FOV, cache status) for a single object."""
-    location = Location(**settings.get("location", {"latitude": 0, "longitude": 0}))
-    telescope = Telescope(**settings.get("telescope", {"focal_length": 400}))
+    location = Location(**(settings.get("location") or default_section("location")))
+    telescope = Telescope(**settings.get("telescope") or default_section("telescope"))
     camera = Camera(
-        **settings.get("camera", {"sensor_width": 23.5, "sensor_height": 15.6})
+        **settings.get("camera") or default_section("camera")
     )
 
     resolved = await asyncio.to_thread(
@@ -920,6 +909,23 @@ def _select_named_objects(all_objects: List[dict], names: List[object]) -> List[
             seen.add(id(obj))
             selected.append(obj)
     return selected
+
+
+def _format_size_arcmin(obj: dict) -> Tuple[float, str]:
+    """(major axis arcmin, display string). The bundled catalogs only carry the major
+    axis; a minor axis is appended if a catalog ever provides one."""
+    try:
+        maj_val = round(float(obj.get("maj_ax") or 0), 2)
+    except (TypeError, ValueError):
+        maj_val = 0
+    size_str = f"{maj_val}'"
+    try:
+        min_val = round(float(obj.get("min_ax") or 0), 2)
+    except (TypeError, ValueError):
+        min_val = 0
+    if min_val > 0:
+        size_str += f" x {min_val}'"
+    return maj_val, size_str
 
 
 _DOWNLOAD_POOL_SIZE = 2
@@ -1431,16 +1437,7 @@ class StreamSession:
                 cached_files = set()
 
         for obj in self.all_objects:
-            maj = obj.get("maj_ax", 0)
-            if isinstance(maj, (int, float)):
-                maj = round(maj, 2)
-
-            size_str = f"{maj}'"
-            if obj.get("min_ax", 0) > 0:
-                min_ax = obj["min_ax"]
-                if isinstance(min_ax, (int, float)):
-                    min_ax = round(min_ax, 2)
-                size_str += f" x {min_ax}'"
+            _, size_str = _format_size_arcmin(obj)
 
             mag = obj.get("magnitude", 99)
             if isinstance(mag, (int, float)):

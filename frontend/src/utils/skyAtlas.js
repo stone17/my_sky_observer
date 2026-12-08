@@ -1,5 +1,16 @@
 import { ref, shallowRef } from 'vue';
 import { angularSeparationDeg, makeTangentBasis } from './gnomonic.js';
+import {
+    PATCH_COUNT,
+    patchCx,
+    patchCy,
+    patchCz,
+    patchRadius,
+    patchCosR,
+    patchSinR,
+    getSkyPatchId
+} from './skyPatches.js';
+
 
 // Re-exported for existing importers (SkyContextMap.vue, userSkyImages.js).
 export { makeTangentBasis };
@@ -23,76 +34,6 @@ export const skyAtlasItems = shallowRef([]);
 export const skyAtlasLod0Sectors = shallowRef([]);
 export const skyAtlasLod1Sectors = shallowRef([]);
 export const skyAtlasLod2Sectors = shallowRef([]);
-
-// 48-patch spherical bounding-cone partition (6 Dec bands x 8 RA sectors) for O(1) LOD sector culling
-const PATCH_DEC_BINS = 6;
-const PATCH_RA_BINS = 8;
-const PATCH_COUNT = PATCH_DEC_BINS * PATCH_RA_BINS;
-const patchCx = new Float64Array(PATCH_COUNT);
-const patchCy = new Float64Array(PATCH_COUNT);
-const patchCz = new Float64Array(PATCH_COUNT);
-const patchRadius = new Float64Array(PATCH_COUNT);
-const patchCosR = new Float64Array(PATCH_COUNT);
-const patchSinR = new Float64Array(PATCH_COUNT);
-
-(() => {
-    const SAMPLES = 12;
-    for (let dBin = 0; dBin < PATCH_DEC_BINS; dBin++) {
-        const decMin = -90.0 + dBin * 30.0;
-        const decMax = decMin + 30.0;
-        for (let rBin = 0; rBin < PATCH_RA_BINS; rBin++) {
-            const raMin = rBin * 45.0;
-            const raMax = raMin + 45.0;
-            const pid = dBin * PATCH_RA_BINS + rBin;
-
-            let sx = 0;
-            let sy = 0;
-            let sz = 0;
-            for (let di = 0; di <= SAMPLES; di++) {
-                const d = (decMin + ((decMax - decMin) * di) / SAMPLES) * DEG2RAD;
-                const cd = Math.cos(d);
-                const sd = Math.sin(d);
-                for (let ri = 0; ri <= SAMPLES; ri++) {
-                    const a = (raMin + ((raMax - raMin) * ri) / SAMPLES) * DEG2RAD;
-                    sx += cd * Math.cos(a);
-                    sy += cd * Math.sin(a);
-                    sz += sd;
-                }
-            }
-            const len = Math.hypot(sx, sy, sz) || 1.0;
-            const cx = sx / len;
-            const cy = sy / len;
-            const cz = sz / len;
-
-            let minDot = 1.0;
-            for (let di = 0; di <= SAMPLES; di++) {
-                const d = (decMin + ((decMax - decMin) * di) / SAMPLES) * DEG2RAD;
-                const cd = Math.cos(d);
-                const sd = Math.sin(d);
-                for (let ri = 0; ri <= SAMPLES; ri++) {
-                    if (di > 0 && di < SAMPLES && ri > 0 && ri < SAMPLES) continue;
-                    const a = (raMin + ((raMax - raMin) * ri) / SAMPLES) * DEG2RAD;
-                    const dot = cx * cd * Math.cos(a) + cy * cd * Math.sin(a) + cz * sd;
-                    if (dot < minDot) minDot = dot;
-                }
-            }
-            const rad = Math.min(Math.PI, Math.acos(Math.max(-1.0, Math.min(1.0, minDot))) + 0.065);
-            patchCx[pid] = cx;
-            patchCy[pid] = cy;
-            patchCz[pid] = cz;
-            patchRadius[pid] = rad;
-            patchCosR[pid] = Math.cos(rad);
-            patchSinR[pid] = Math.sin(rad);
-        }
-    }
-})();
-
-const getSkyPatchId = (raDeg, decDeg) => {
-    const r = ((raDeg % 360) + 360) % 360;
-    const dBin = Math.max(0, Math.min(PATCH_DEC_BINS - 1, Math.floor((decDeg + 90.0) / 30.0)));
-    const rBin = Math.max(0, Math.min(PATCH_RA_BINS - 1, Math.floor(r / 45.0)));
-    return dBin * PATCH_RA_BINS + rBin;
-};
 
 let loadPromise = null;
 let sheetMetaByIndex = new Map();

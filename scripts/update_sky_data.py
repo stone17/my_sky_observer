@@ -39,18 +39,6 @@ def round_dec(lat: float) -> float:
     return round(float(lat), 4)
 
 
-def simplify_ring(coords, step: int = 2):
-    if len(coords) <= 8:
-        return [[lon_to_ra_deg(p[0]), round_dec(p[1])] for p in coords]
-    pts = coords[:-1:step]
-    if len(pts) < 4:
-        pts = coords[:-1]
-    out = [[lon_to_ra_deg(p[0]), round_dec(p[1])] for p in pts]
-    if out and out[0] != out[-1]:
-        out.append(list(out[0]))
-    return out
-
-
 def build_sky_data():
     stars_geo = fetch_json("stars.6.json")
     star_names = fetch_json("starnames.json")

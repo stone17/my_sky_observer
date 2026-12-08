@@ -26,17 +26,16 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
-import httpx
 import numpy as np
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from backend.astro_utils import auto_stretch_image
-from backend.config import CACHE_DIR, load_settings
+from backend.config import CACHE_DIR, default_section, load_settings
 from backend.image_service import (
     ALLOWED_IMAGE_SOURCES,
+    download_image,
     _is_cached_image_file,
     get_cache_info,
     list_cached_sky_images,
@@ -64,7 +63,6 @@ from backend.sky_atlas import (
 )
 from backend.stream_service import compute_fov_and_setup
 
-SKYVIEW_CGI_URL = "https://skyview.gsfc.nasa.gov/current/cgi/runquery.pl"
 FEATHER_EDGE_FRAC = 0.08
 COVERAGE_TARGET = 0.99
 
@@ -96,16 +94,15 @@ def detect_target_setup(
 
     active_setup_hash: Optional[str] = None
     settings_fov = 1.5
-    settings_res = int(settings.get("survey_resolution") or 1024)
-    settings_source = str(settings.get("image_source") or "dss2r").lower()
+    img_srv = settings.get("image_server") if isinstance(settings.get("image_server"), dict) else {}
+    settings_res = int(img_srv.get("resolution") or 1024)
+    settings_source = str(img_srv.get("source") or "dss2r").lower()
     if settings_source not in ALLOWED_IMAGE_SOURCES:
         settings_source = "dss2r"
 
     try:
-        telescope = Telescope(**settings.get("telescope", {"focal_length": 400}))
-        camera = Camera(
-            **settings.get("camera", {"sensor_width": 23.5, "sensor_height": 15.6})
-        )
+        telescope = Telescope(**(settings.get("telescope") or default_section("telescope")))
+        camera = Camera(**(settings.get("camera") or default_section("camera")))
         fov_info = compute_fov_and_setup(telescope, camera, settings)
         active_setup_hash = fov_info.get("setup_hash")
         settings_fov = float(fov_info.get("default_download_fov") or settings_fov)
@@ -684,96 +681,37 @@ def _collect_existing_sky_items(
 
 
 async def _download_single_skyfill_tile(
-    client: httpx.AsyncClient,
-    semaphore: asyncio.Semaphore,
     ra: float,
     dec: float,
     fov: float,
     resolution: int,
     source: str,
-    filepath: str,
+    setup_hash: str,
+    cache_dir: str,
     object_id: str,
-    max_attempts: int = 5,
+    timeout: int,
 ) -> bool:
-    """Download, auto-stretch, and atomically save one SkyView JPEG cutout."""
-    if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+    """Download one gap-fill tile through the app's own SkyView client, so the script
+    gets the same retries, busy handling and wide-FOV survey fallback (dss /
+    mellinger-r) as the server instead of a second, divergent implementation."""
+    try:
+        await download_image(
+            ra,
+            dec,
+            fov,
+            object_id,
+            setup_hash,
+            resolution=resolution,
+            source=source,
+            timeout=timeout,
+            cache_dir=cache_dir,
+        )
         return True
-
-    params = {
-        "Survey": source,
-        "Position": f"{ra:.5f},{dec:.5f}",
-        "Size": f"{max(fov, 0.25):.4f}",
-        "Pixels": str(int(resolution)),
-        "Return": "JPG",
-    }
-    base_delay = 1.8
-
-    async with semaphore:
-        if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
-            return True
-
-        for attempt in range(1, max_attempts + 1):
-            try:
-                resp = await client.get(SKYVIEW_CGI_URL, params=params)
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    raise RuntimeError(f"SkyView HTTP {resp.status_code}")
-                resp.raise_for_status()
-
-                ctype = resp.headers.get("Content-Type", "")
-                if "text" in ctype.lower():
-                    snippet = resp.text[:180]
-                    if (
-                        "too many processes" in snippet.lower()
-                        or "busy" in snippet.lower()
-                    ):
-                        raise RuntimeError("SkyView busy ('Too Many Processes')")
-                    raise ValueError(
-                        f"SkyView returned unexpected HTML for {object_id}: {snippet[:90]}"
-                    )
-
-                stretched = await asyncio.to_thread(auto_stretch_image, resp.content)
-                part_path = f"{filepath}.part.{os.getpid()}"
-                try:
-                    with open(part_path, "wb") as f:
-                        f.write(stretched)
-                    os.replace(part_path, filepath)
-                except OSError:
-                    try:
-                        if os.path.exists(part_path):
-                            os.remove(part_path)
-                    except OSError:
-                        pass
-                    try:
-                        with open(filepath, "wb") as f:
-                            f.write(stretched)
-                    except OSError as disk_exc:
-                        raise FatalDiskWriteError(
-                            f"Cannot write '{filepath}': {disk_exc}"
-                        ) from disk_exc
-                return True
-
-            except FatalDiskWriteError:
-                raise
-            except (httpx.TransportError, RuntimeError) as exc:
-                if attempt < max_attempts:
-                    delay = base_delay * (2 ** (attempt - 1))
-                    await asyncio.sleep(delay)
-                    continue
-                print(
-                    f"  [WARN] Failed {object_id} after {max_attempts} attempts: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return False
-            except Exception as exc:
-                print(
-                    f"  [ERROR] Permanent failure for {object_id}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return False
-
-    return False
+    except OSError as exc:
+        raise FatalDiskWriteError(f"Cannot write tile {object_id}: {exc}") from exc
+    except Exception as exc:
+        print(f"  [WARN] Failed {object_id}: {exc}", file=sys.stderr, flush=True)
+        return False
 
 
 async def download_planned_tiles(
@@ -811,59 +749,66 @@ async def download_planned_tiles(
 
     total = len(pending)
     conc = max(1, min(6, int(concurrency)))
-    semaphore = asyncio.Semaphore(conc)
-    limits = httpx.Limits(max_connections=conc + 2, max_keepalive_connections=conc)
+    work_queue: asyncio.Queue = asyncio.Queue()
+    for it in pending:
+        work_queue.put_nowait(it)
 
     downloaded = 0
     failed = 0
     done = 0
     t0 = time.perf_counter()
 
-    async with httpx.AsyncClient(timeout=timeout, verify=True, limits=limits) as client:
+    async def _worker(item: Tuple[float, float, str, str]) -> None:
+        nonlocal downloaded, failed, done
+        ra, dec, obj_id, _fpath = item
+        ok = await _download_single_skyfill_tile(
+            ra=ra,
+            dec=dec,
+            fov=fov,
+            resolution=resolution,
+            source=source,
+            setup_hash=setup_hash,
+            cache_dir=root_cache_dir,
+            object_id=obj_id,
+            timeout=timeout,
+        )
+        done += 1
+        if ok:
+            downloaded += 1
+        else:
+            failed += 1
 
-        async def _worker(item: Tuple[float, float, str, str]) -> None:
-            nonlocal downloaded, failed, done
-            ra, dec, obj_id, fpath = item
-            ok = await _download_single_skyfill_tile(
-                client=client,
-                semaphore=semaphore,
-                ra=ra,
-                dec=dec,
-                fov=fov,
-                resolution=resolution,
-                source=source,
-                filepath=fpath,
-                object_id=obj_id,
+        elapsed = max(0.001, time.perf_counter() - t0)
+        rate = done / elapsed
+        rem_s = int(round((total - done) / max(rate, 1e-4)))
+        mins, secs = divmod(rem_s, 60)
+        hrs, mins = divmod(mins, 60)
+        eta_str = f"{hrs:d}h {mins:02d}m" if hrs else f"{mins:02d}m {secs:02d}s"
+        status_tag = "OK" if ok else "FAIL"
+        if done == 1 or done == total or done % 5 == 0 or not ok:
+            print(
+                f"  [{done:4d}/{total} | {100.0 * done / total:5.1f}% | "
+                f"{rate:4.2f} tiles/s | ETA {eta_str}] {status_tag} {obj_id} "
+                f"(RA {ra:7.3f}°, Dec {dec:+7.3f}°)",
+                flush=True,
             )
-            done += 1
-            if ok:
-                downloaded += 1
-            else:
-                failed += 1
 
-            elapsed = max(0.001, time.perf_counter() - t0)
-            rate = done / elapsed
-            rem_s = int(round((total - done) / max(rate, 1e-4)))
-            mins, secs = divmod(rem_s, 60)
-            hrs, mins = divmod(mins, 60)
-            eta_str = f"{hrs:d}h {mins:02d}m" if hrs else f"{mins:02d}m {secs:02d}s"
-            status_tag = "OK" if ok else "FAIL"
-            if done == 1 or done == total or done % 5 == 0 or not ok:
-                print(
-                    f"  [{done:4d}/{total} | {100.0 * done / total:5.1f}% | "
-                    f"{rate:4.2f} tiles/s | ETA {eta_str}] {status_tag} {obj_id} "
-                    f"(RA {ra:7.3f}°, Dec {dec:+7.3f}°)",
-                    flush=True,
-                )
+    async def _pool_worker() -> None:
+        while True:
+            try:
+                item = work_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            await _worker(item)
 
-        tasks = [asyncio.create_task(_worker(it)) for it in pending]
-        try:
-            await asyncio.gather(*tasks)
-        except (KeyboardInterrupt, asyncio.CancelledError, FatalDiskWriteError):
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+    tasks = [asyncio.create_task(_pool_worker()) for _ in range(min(conc, total))]
+    try:
+        await asyncio.gather(*tasks)
+    except (KeyboardInterrupt, asyncio.CancelledError, FatalDiskWriteError):
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
     return downloaded, skipped, failed
 

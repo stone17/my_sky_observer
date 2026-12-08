@@ -1,6 +1,7 @@
 import { ref, shallowRef, watch } from 'vue';
 import { makeTangentBasis } from './skyAtlas.js';
 import { forgetCachedImage } from './imageElementCache.js';
+import { getSkyPatchId } from './skyPatches.js';
 import { DEG2RAD, RAD2DEG, wrapRaDeg } from './observingTime.js';
 import { computeSensorFov } from './fov.js';
 import { locateInSkyView } from './skyViewOptions.js';
@@ -12,18 +13,6 @@ const STORAGE_KEYS = {
     userImagesBlendMode: 'sky_observer_user_images_blend_v1',
     showUserImageBorders: 'sky_observer_user_images_borders_v1',
     browserOverrides: 'sky_observer_user_images_browser_overrides_v1'
-};
-
-const PATCH_DEC_BINS = 6;
-const PATCH_RA_BINS = 8;
-
-const getSkyPatchId = (raDeg, decDeg) => {
-    let r = Number(raDeg) % 360.0;
-    if (r < 0) r += 360.0;
-    const rBin = Math.min(PATCH_RA_BINS - 1, Math.max(0, (r / 45.0) | 0));
-    const dClamped = Math.max(-90.0, Math.min(89.999, Number(decDeg)));
-    const dBin = Math.min(PATCH_DEC_BINS - 1, Math.max(0, ((dClamped + 90.0) / 30.0) | 0));
-    return dBin * PATCH_RA_BINS + rBin;
 };
 
 const readBool = (key, fallback) => {

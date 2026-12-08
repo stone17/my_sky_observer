@@ -159,6 +159,28 @@ _settings_cache = {
 }
 
 
+_default_settings_cache: dict = {}
+
+
+def default_section(name: str) -> dict:
+    """A copy of one section of settings_default.yaml (telescope, camera, location).
+
+    The single source for fallback equipment/location values, so code paths that
+    lack a user setting never drift from the shipped defaults.
+    """
+    if "data" not in _default_settings_cache:
+        data = {}
+        path = get_resource_path(SETTINGS_DEFAULT_FILE)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        except Exception as exc:
+            logger.error("Failed to read default settings %s: %s", path, exc)
+        _default_settings_cache["data"] = data
+    section = _default_settings_cache["data"].get(name)
+    return copy.deepcopy(section) if isinstance(section, dict) else {}
+
+
 def get_resource_path(relative_path: str) -> str:
     if hasattr(sys, "_MEIPASS"):
         return os.path.join(sys._MEIPASS, relative_path)
