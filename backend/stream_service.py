@@ -1437,7 +1437,7 @@ class StreamSession:
                 cached_files = set()
 
         for obj in self.all_objects:
-            _, size_str = _format_size_arcmin(obj)
+            maj, size_str = _format_size_arcmin(obj)
 
             mag = obj.get("magnitude", 99)
             if isinstance(mag, (int, float)):
