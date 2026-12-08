@@ -29,24 +29,11 @@ import {
     updateEphemerisItem
 } from '../utils/skyViewOptions.js';
 import {
-    showUserImages,
-    userImagesOpacity,
-    userImagesBlendMode,
-    showUserImageBorders,
-    userImagesFolder,
-    userImagesSourceMode,
-    userSkyImages,
-    mappedUserSkyImages,
+    USER_PHOTOS_TAB,
     isLoadingUserImages,
-    userImagesScanLabel,
-    ensureUserImagesLoaded,
-    refreshUserImages,
-    pickNativeUserImagesFolder,
-    updateUserImageOverride,
-    loadUserImagesFromBrowserFiles,
-    openUserImagesModal,
-    startInteractivePhotoAlignment
+    isBatchSolvingUserImages
 } from '../utils/userSkyImages.js';
+import UserPhotosPage from './UserPhotosPage.vue';
 
 const props = defineProps({
     settings: Object,
@@ -130,66 +117,14 @@ const emit = defineEmits([
     'toggle-mobile-list'
 ]);
 
-const activeTab = ref(props.activeTab); // 'filters' | 'equipment' | 'location' | 'sky' | 'images' | 'nina' | null
+const activeTab = ref(props.activeTab); // 'filters' | 'equipment' | 'location' | 'sky' | 'photos' | 'images' | 'nina' | null
 
 watch(() => props.activeTab, (newVal) => {
     activeTab.value = newVal;
     if (newVal === 'sky') {
         ensureEphemeridesLoaded();
-        ensureUserImagesLoaded();
     }
 });
-
-const leftBrowserFolderInputRef = ref(null);
-
-// Photos removed in the manager stay on disk but are hidden everywhere in the UI.
-const listedSkyPhotos = computed(() => userSkyImages.value.filter((p) => !p.removed));
-
-const activeFolderBasename = computed(() => {
-    const raw = String(userImagesFolder.value || '').trim();
-    if (!raw) return '';
-    const parts = raw.split(/[\\/]/).filter(Boolean);
-    return parts.length > 0 ? parts[parts.length - 1] : raw;
-});
-
-const handleQuickSelectUserFolder = async () => {
-    const res = await pickNativeUserImagesFolder();
-    if (!res.supported && leftBrowserFolderInputRef.value) {
-        leftBrowserFolderInputRef.value.value = '';
-        leftBrowserFolderInputRef.value.click();
-    }
-};
-
-const handleLeftBrowserFolderChange = async (evt) => {
-    const files = evt.target?.files;
-    if (!files || files.length === 0) return;
-    await loadUserImagesFromBrowserFiles(files, props.settings, props.objects);
-};
-
-const handleQuickLocateUserPhoto = (photo) => {
-    if (!photo || !photo.mapped) return;
-    if (!photo.visible) {
-        updateUserImageOverride(photo, { visible: true });
-    }
-    showUserImages.value = true;
-    const zoomFov = Math.max(1.2, Math.min(95.0, Math.max(photo.fov_w, photo.fov_h) * 2.8));
-    locateInSkyView(photo.ra, photo.dec, photo.label || photo.filename, zoomFov);
-};
-
-const handleQuickAlignUserPhoto = (photo) => {
-    if (!photo) return;
-    const fallbackRa = Number.isFinite(Number(props.selectedObject?.ra))
-        ? Number(props.selectedObject.ra)
-        : 83.822;
-    const fallbackDec = Number.isFinite(Number(props.selectedObject?.dec))
-        ? Number(props.selectedObject.dec)
-        : -5.391;
-    startInteractivePhotoAlignment(photo, {
-        fallbackRa,
-        fallbackDec,
-        settings: props.settings
-    });
-};
 
 const setSkyFrameMode = (mode) => {
     skyFrameMode.value = mode === 'horizon' ? 'horizon' : 'sky';
@@ -216,6 +151,13 @@ const onOpenLeftTab = (e) => {
             activeTab.value = e.detail;
             emit('update-active-tab', e.detail);
         }
+    }
+};
+
+// Only closes the drawer if it still shows the tab that asked (e.g. Photos revealing the Sky View).
+const onCloseLeftTab = (e) => {
+    if (!e.detail || activeTab.value === e.detail) {
+        closePanel();
     }
 };
 
@@ -444,16 +386,17 @@ onMounted(() => {
     fetchPresets();
     fetchCacheStatus();
     ensureEphemeridesLoaded();
-    ensureUserImagesLoaded();
     // Collapse by default on narrow screens
     if (window.innerWidth <= 1024) {
         activeTab.value = null;
     }
     const interval = setInterval(fetchCacheStatus, 10000);
     window.addEventListener('open-left-tab', onOpenLeftTab);
+    window.addEventListener('close-left-tab', onCloseLeftTab);
     onUnmounted(() => {
         clearInterval(interval);
         window.removeEventListener('open-left-tab', onOpenLeftTab);
+        window.removeEventListener('close-left-tab', onCloseLeftTab);
     });
 });
 
@@ -803,6 +746,19 @@ const activeFiltersCount = computed(() => {
                 <button
                     type="button"
                     class="rail-btn"
+                    :class="{ active: activeTab === USER_PHOTOS_TAB }"
+                    @click="toggleTab(USER_PHOTOS_TAB)"
+                    title="My Sky Photos & Plate Solving"
+                    aria-label="My Sky Photos & Plate Solving"
+                >
+                    <span class="rail-icon">📷</span>
+                    <span class="rail-label">Photos</span>
+                    <span v-if="isLoadingUserImages || isBatchSolvingUserImages" class="rail-badge pulse">⟳</span>
+                </button>
+
+                <button
+                    type="button"
+                    class="rail-btn"
                     :class="{ active: activeTab === 'images' }"
                     @click="toggleTab('images')"
                     title="Image Server, Downloads & Cache"
@@ -853,13 +809,14 @@ const activeFiltersCount = computed(() => {
         </nav>
 
         <!-- Expandable Drawer -->
-        <div class="drawer-panel" v-if="activeTab">
+        <div class="drawer-panel" :class="{ wide: activeTab === USER_PHOTOS_TAB }" v-if="activeTab">
             <header class="drawer-header">
                 <h3>
                     <template v-if="activeTab === 'filters'">Target Filters</template>
                     <template v-else-if="activeTab === 'equipment'">Equipment & Profiles</template>
                     <template v-else-if="activeTab === 'location'">Observer Location</template>
                     <template v-else-if="activeTab === 'sky'">Sky View Options & Layers</template>
+                    <template v-else-if="activeTab === USER_PHOTOS_TAB">My Sky Photos & Plate Solving</template>
                     <template v-else-if="activeTab === 'images'">Images & Cache</template>
                     <template v-else-if="activeTab === 'nina'">N.I.N.A. Integration</template>
                 </h3>
@@ -1572,163 +1529,6 @@ const activeFiltersCount = computed(() => {
                         </div>
                     </div>
 
-                    <!-- User's Own Sky Photos Layer -->
-                    <div class="section-card">
-                        <div class="section-title-row">
-                            <h4>📷 My Sky Photos</h4>
-                            <span v-if="mappedUserSkyImages.length > 0" class="badge-accent">
-                                {{ mappedUserSkyImages.length }} mapped
-                            </span>
-                        </div>
-
-                        <input
-                            ref="leftBrowserFolderInputRef"
-                            type="file"
-                            webkitdirectory
-                            directory
-                            multiple
-                            style="display: none"
-                            @change="handleLeftBrowserFolderChange"
-                        />
-
-                        <div class="threshold-item">
-                            <label class="toggle-label">
-                                <input type="checkbox" v-model="showUserImages" />
-                                <span>Show My Sky Photos</span>
-                            </label>
-                        </div>
-
-                        <div class="threshold-item" :class="{ 'sky-subtoggle-disabled': !showUserImages }">
-                            <label class="toggle-label">
-                                <input
-                                    type="checkbox"
-                                    v-model="showUserImageBorders"
-                                    :disabled="!showUserImages"
-                                />
-                                <span>Photo Frame Borders &amp; Labels</span>
-                            </label>
-                        </div>
-
-                        <div class="user-photo-blend-block" :class="{ 'sky-subtoggle-disabled': !showUserImages }">
-                            <div class="sky-frame-row">
-                                <button
-                                    type="button"
-                                    class="preset-btn sky-frame-btn"
-                                    :class="{ active: userImagesBlendMode === 'normal' }"
-                                    :aria-pressed="userImagesBlendMode === 'normal'"
-                                    :disabled="!showUserImages"
-                                    @click="userImagesBlendMode = 'normal'"
-                                    title="Opaque/alpha overlay directly on top of the sky survey"
-                                >
-                                    Normal
-                                </button>
-                                <button
-                                    type="button"
-                                    class="preset-btn sky-frame-btn"
-                                    :class="{ active: userImagesBlendMode === 'screen' }"
-                                    :aria-pressed="userImagesBlendMode === 'screen'"
-                                    :disabled="!showUserImages"
-                                    @click="userImagesBlendMode = 'screen'"
-                                    title="Screen-blend photos smoothly into the dark night sky"
-                                >
-                                    Screen Blend
-                                </button>
-                            </div>
-
-                            <div class="user-opacity-row">
-                                <span class="sky-frame-label">Opacity: {{ Math.round(userImagesOpacity * 100) }}%</span>
-                                <input
-                                    type="range"
-                                    min="0.1"
-                                    max="1"
-                                    step="0.05"
-                                    v-model.number="userImagesOpacity"
-                                    :disabled="!showUserImages"
-                                    class="user-opacity-slider"
-                                />
-                            </div>
-                        </div>
-
-                        <div v-if="userImagesFolder" class="user-folder-pill" :title="userImagesFolder">
-                            <span class="user-folder-name">📁 {{ activeFolderBasename }}</span>
-                            <button
-                                v-if="userImagesSourceMode === 'local'"
-                                type="button"
-                                class="sky-ephem-mini-btn"
-                                :disabled="isLoadingUserImages"
-                                @click="refreshUserImages(true)"
-                                title="Rescan photo folder"
-                            >
-                                ↻
-                            </button>
-                        </div>
-
-                        <div v-if="listedSkyPhotos.length > 0" class="sky-ephem-mini-list">
-                            <div
-                                v-for="photo in listedSkyPhotos.slice(0, 8)"
-                                :key="photo.id"
-                                class="sky-ephem-mini-item"
-                                :class="{ muted: !photo.visible || !photo.mapped || !showUserImages }"
-                            >
-                                <span
-                                    class="sky-ephem-dot"
-                                    :style="{ backgroundColor: photo.mapped ? '#2dd4bf' : '#f87171' }"
-                                ></span>
-                                <span class="sky-ephem-name" :title="photo.filename">
-                                    {{ photo.label || photo.filename }}
-                                </span>
-                                <button
-                                    type="button"
-                                    class="sky-ephem-mini-btn"
-                                    @click="handleQuickAlignUserPhoto(photo)"
-                                    title="Visually drag, rotate &amp; scale this photo on the Sky View"
-                                >
-                                    ✥
-                                </button>
-                                <button
-                                    v-if="photo.mapped"
-                                    type="button"
-                                    class="sky-ephem-mini-btn"
-                                    @click="handleQuickLocateUserPhoto(photo)"
-                                    title="Center Sky View on this photo"
-                                >
-                                    ⌖
-                                </button>
-                                <button
-                                    v-if="photo.mapped"
-                                    type="button"
-                                    class="sky-ephem-mini-btn"
-                                    @click="updateUserImageOverride(photo, { visible: !photo.visible })"
-                                    :title="photo.visible ? 'Hide photo' : 'Show photo'"
-                                >
-                                    {{ photo.visible ? '👁' : '🚫' }}
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="user-photo-btn-row">
-                            <button
-                                type="button"
-                                class="btn-primary sky-ephem-manage-btn"
-                                :disabled="isLoadingUserImages"
-                                @click="handleQuickSelectUserFolder"
-                            >
-                                <span>📁 {{ isLoadingUserImages ? userImagesScanLabel : 'Select Folder…' }}</span>
-                            </button>
-                            <button
-                                type="button"
-                                class="btn-secondary user-manage-btn"
-                                @click="openUserImagesModal"
-                                title="Open photo alignment manager & folder options"
-                            >
-                                ⚙ Manage
-                                <span v-if="listedSkyPhotos.length > 0" class="sky-ephem-count-badge">
-                                    {{ listedSkyPhotos.length }}
-                                </span>
-                            </button>
-                        </div>
-                    </div>
-
                     <!-- Target Tracking, Horizon & Observation Mode -->
                     <div class="section-card">
                         <div class="section-title-row">
@@ -1774,6 +1574,14 @@ const activeFiltersCount = computed(() => {
                         </template>
                     </div>
                 </div>
+
+                <!-- TAB: MY SKY PHOTOS & PLATE SOLVING -->
+                <UserPhotosPage
+                    v-else-if="activeTab === USER_PHOTOS_TAB"
+                    :settings="settings"
+                    :objects="objects"
+                    :selected-object="selectedObject"
+                />
 
                 <!-- TAB 4: IMAGE SERVER, DOWNLOADS & CACHE -->
                 <div v-else-if="activeTab === 'images'" class="tab-section">
@@ -2172,6 +1980,11 @@ const activeFiltersCount = computed(() => {
     box-shadow: 4px 0 12px rgba(0, 0, 0, 0.25);
 }
 
+/* Photos page has thumbnails, solver setup and per-photo actions: give it more room */
+.drawer-panel.wide {
+    width: 420px;
+}
+
 .drawer-header {
     display: flex;
     justify-content: space-between;
@@ -2228,63 +2041,6 @@ const activeFiltersCount = computed(() => {
 .section-card:hover {
     border-color: #4b5563;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-}
-
-.user-photo-blend-block {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    margin: 8px 0;
-}
-
-.user-opacity-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-}
-
-.user-opacity-slider {
-    width: 110px;
-    margin: 0;
-}
-
-.user-folder-pill {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding: 4px 8px;
-    margin: 4px 0 6px;
-    border-radius: 5px;
-    background: rgba(13, 148, 136, 0.14);
-    border: 1px solid rgba(45, 212, 191, 0.32);
-    font-size: 0.73rem;
-    color: #99f6e4;
-}
-
-.user-folder-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.user-photo-btn-row {
-    display: flex;
-    gap: 6px;
-    margin-top: 8px;
-}
-
-.user-photo-btn-row .btn-primary {
-    flex: 1;
-}
-
-.user-manage-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 10px;
-    white-space: nowrap;
 }
 
 .section-card h4 {
@@ -3285,6 +3041,11 @@ const activeFiltersCount = computed(() => {
         z-index: 2500;
     }
 
+    .drawer-panel.wide {
+        width: calc(100vw - 56px);
+        max-width: 460px;
+    }
+
     .mobile-backdrop {
         display: block;
         position: fixed;
@@ -3361,6 +3122,11 @@ const activeFiltersCount = computed(() => {
         border-radius: 14px 14px 0 0;
         box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.75);
         z-index: 2600;
+    }
+
+    .drawer-panel.wide {
+        width: 100vw;
+        max-width: 100vw;
     }
 
     .mobile-backdrop {

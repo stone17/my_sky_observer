@@ -50,7 +50,7 @@ uvicorn backend.main:app --reload
 
 ### Plate Solving Your Own Photos
 
-**My Sky Photos → ⚙ Solver Settings** can install both offline solvers for you:
+The **📷 Photos** page (left rail) has a **Plate Solving** section that can install both offline solvers for you:
 
 - **⬇ Download ASTAP**: the ASTAP command-line solver and its D50 star database (~900 MB) from SourceForge. Each file is checked against a pinned SHA-256 and installed into the app's data folder. When ASTAP publishes a new build, the old pins stop matching and the download fails safely; refresh them with `python scripts/update_astap_pins.py` (add `--database` to re-pin D50 as well).
 - **⬇ Download Skyshot Index**: Skyshot's ~840 MB index. The Windows binary and Docker image already include the Skyshot solver itself.

@@ -56,12 +56,20 @@ export const userImagesOpacity = ref(readFloat(STORAGE_KEYS.userImagesOpacity, 0
 export const userImagesBlendMode = ref(readBlendMode());
 export const showUserImageBorders = ref(readBool(STORAGE_KEYS.showUserImageBorders, true));
 
-export const isUserImagesModalOpen = ref(false);
-export const openUserImagesModal = () => {
-    isUserImagesModalOpen.value = true;
+// The photo manager is its own left-panel page ("photos" tab); LeftPanel listens for these events.
+export const USER_PHOTOS_TAB = 'photos';
+// Below this window width the left drawer covers the Sky View instead of sitting beside it.
+const DRAWER_OVERLAY_MAX_WIDTH_PX = 1024;
+
+export const openUserPhotosPage = () => {
+    window.dispatchEvent(new CustomEvent('open-left-tab', { detail: USER_PHOTOS_TAB }));
 };
-export const closeUserImagesModal = () => {
-    isUserImagesModalOpen.value = false;
+
+// Close the Photos page when it would hide the Sky View (e.g. to locate or align a photo).
+export const revealSkyViewFromUserPhotosPage = () => {
+    if (window.innerWidth <= DRAWER_OVERLAY_MAX_WIDTH_PX) {
+        window.dispatchEvent(new CustomEvent('close-left-tab', { detail: USER_PHOTOS_TAB }));
+    }
 };
 
 export const userImagesFolder = ref('');
@@ -1290,6 +1298,30 @@ export const solveUserSkyImage = async (item, solverName = 'astap', explicitHint
     }
 };
 
+// Batch solving lives here (not in the Photos page) so it keeps running and stays
+// cancellable when the page is closed and reopened.
+export const isBatchSolvingUserImages = ref(false);
+let cancelBatchSolveRequested = false;
+
+export const cancelBatchSolveUserImages = () => {
+    if (isBatchSolvingUserImages.value) cancelBatchSolveRequested = true;
+};
+
+export const batchSolveUserSkyImages = async (items, solverName) => {
+    if (isBatchSolvingUserImages.value || !Array.isArray(items) || items.length === 0) return;
+    isBatchSolvingUserImages.value = true;
+    cancelBatchSolveRequested = false;
+    try {
+        for (const item of items) {
+            if (cancelBatchSolveRequested) break;
+            await solveUserSkyImage(item, solverName);
+        }
+    } finally {
+        isBatchSolvingUserImages.value = false;
+        cancelBatchSolveRequested = false;
+    }
+};
+
 // --- INTERACTIVE SKY VIEW VISUAL ALIGNMENT ACTIONS ---
 
 export const refreshAligningDraftGeometry = () => {
@@ -1352,7 +1384,7 @@ export const startInteractivePhotoAlignment = (
     };
 
     showUserImages.value = true;
-    closeUserImagesModal();
+    revealSkyViewFromUserPhotosPage();
     refreshAligningDraftGeometry();
 
     const targetMapFov = Math.max(1.5, Math.min(90.0, Math.max(initFovW, initFovH) * 2.8));

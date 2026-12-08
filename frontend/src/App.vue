@@ -6,7 +6,6 @@ import ObjectList from './components/ObjectList.vue';
 import Framing from './components/Framing.vue';
 import AltitudeGraph from './components/AltitudeGraph.vue';
 import EphemerisModal from './components/EphemerisModal.vue';
-import UserImagesModal from './components/UserImagesModal.vue';
 import ToastContainer from './components/ToastContainer.vue';
 import { pushErrorToast, describeHttpError } from './utils/toast.js';
 import { computeDefaultImageFov, computeSensorFov, normalizeImageFov } from './utils/fov.js';
@@ -2375,13 +2374,6 @@ watch(clientSettings, () => {
         <EphemerisModal
             :settings="settings"
             :effective-time-ms="effectiveObsTimeMs"
-        />
-
-        <!-- User Sky Photos Folder & WCS Alignment Manager -->
-        <UserImagesModal
-            :settings="settings"
-            :objects="objects"
-            :selected-object="selectedObject"
         />
 
         <!-- Persistent Dismissible Toast Notifications -->

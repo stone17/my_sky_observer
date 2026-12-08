@@ -46,7 +46,7 @@ import {
     userSkyImages,
     userImagesVersion,
     ensureUserImagesLoaded,
-    openUserImagesModal,
+    openUserPhotosPage,
     aligningPhotoId,
     aligningDraft,
     aligningPreparedGeometry,
@@ -5710,7 +5710,7 @@ onUnmounted(() => {
                     type="button"
                     class="sky-layer-chip user-photos-chip"
                     :class="{ active: showUserImages && mappedUserSkyImages.length > 0 }"
-                    @click="runSkyMenuAction(() => openUserImagesModal())"
+                    @click="runSkyMenuAction(() => openUserPhotosPage())"
                     title="Select a folder & manage your own astrophotography images mapped onto the Sky View"
                 >
                     <span>📷 My Photos<template v-if="mappedUserSkyImages.length > 0"> ({{ mappedUserSkyImages.length }})</template></span>
