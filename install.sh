@@ -5,7 +5,7 @@ set -e
 echo "--- My Sky Observer Installer ---"
 
 echo "[1/3] Installing Python Dependencies..."
-pip install -r requirements.txt
+python -m pip install -r requirements-desktop.txt
 
 echo "[2/3] Installing Frontend Dependencies..."
 cd frontend

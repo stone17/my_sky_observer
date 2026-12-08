@@ -1,101 +1,83 @@
-import uvicorn
-import threading
-import webview
-import sys
-import time
+"""Desktop wrapper: runs the FastAPI backend on a free loopback port and opens it in a
+pywebview window."""
+import json
 import os
+import secrets
+import socket
+import threading
+import time
 from urllib.request import urlopen
 
-# Import your FastAPI app instance
-from backend.main import app
+import uvicorn
+import webview
 
 DEBUG = False
+WINDOW_TITLE = "My Sky Observer"
 
-def patch_frontend_dist():
-    """
-    Patches the built HTML to force Dark Mode and correct background color.
-    """
-    dist_index = os.path.join("frontend", "dist", "index.html")
-    
-    if not os.path.exists(dist_index):
-        print(f"WARNING: {dist_index} not found. Skipping patch.")
-        return
+# Unique per launch so the readiness probe can tell our server from a foreign one.
+os.environ.setdefault("MSO_INSTANCE_TOKEN", secrets.token_hex(16))
 
-    try:
-        with open(dist_index, "r", encoding="utf-8") as f:
-            content = f.read()
+from backend.main import APP_SIGNATURE, app  # noqa: E402  (needs the env var above)
 
-        modified = False
 
-        # 1. Inject Style Block (Background Color)
-        style_tag = "<style>html, body { background-color: #111827; margin: 0; padding: 0; height: 100%; overflow: hidden; }</style>"
-        if "background-color: #111827" not in content:
-            print("PATCHING: Injecting dark background style...")
-            content = content.replace("</head>", f"{style_tag}</head>")
-            modified = True
+def find_free_port(host: str = "127.0.0.1") -> int:
+    """Ask the OS for an unused port. Prefer 8000 so bookmarks/dev URLs keep working."""
+    for candidate in (8000, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, candidate))
+            except OSError:
+                continue
+            return sock.getsockname()[1]
+    raise RuntimeError("No free local port available")
 
-        # 2. Force PicoCSS Dark Mode (prevents white flash from framework)
-        if "data-theme=\"dark\"" not in content:
-            print("PATCHING: Forcing PicoCSS Dark Mode...")
-            # Replace <html> or <html lang="en"> with <html data-theme="dark" lang="en">
-            if "<html" in content and "data-theme" not in content:
-                content = content.replace("<html", '<html data-theme="dark"')
-                modified = True
 
-        if modified:
-            with open(dist_index, "w", encoding="utf-8") as f:
-                f.write(content)
-            print("PATCHING: Success. HTML updated.")
-        else:
-            print("PATCHING: File is already up to date.")
-            
-    except Exception as e:
-        print(f"PATCHING FAILED: {e}")
+def run_server(port: int):
+    uvicorn.run(app, host="127.0.0.1", port=port)
 
-def run_server():
-    """Runs the Uvicorn server."""
-    uvicorn.run(app, host="127.0.0.1", port=8000)
 
-def wait_for_server(url: str, timeout: int = 10):
-    """Waits for the server to be ready before opening the window."""
-    start_time = time.time()
-    while time.time() - start_time < timeout:
+def wait_for_server(base_url: str, server_thread: threading.Thread, timeout: float = 20.0) -> bool:
+    """Wait until /api/health answers with OUR signature and instance token."""
+    expected_token = os.environ["MSO_INSTANCE_TOKEN"]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not server_thread.is_alive():
+            print("Error: the backend server thread exited during startup.")
+            return False
         try:
-            urlopen(url)
-            print("Server is up!")
-            return True
+            with urlopen(f"{base_url}/api/health", timeout=2) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if payload.get("app") == APP_SIGNATURE and payload.get("instance") == expected_token:
+                print("Server is up!")
+                return True
+            print("Error: another application is answering on this port.")
+            return False
         except Exception:
             time.sleep(0.1)
     print("Error: Server did not start within the timeout period.")
     return False
 
-def main():
-    # 1. PATCH HTML
-    patch_frontend_dist()
 
-    # 2. Start Server
-    server_thread = threading.Thread(target=run_server)
-    server_thread.daemon = True
+def main():
+    port = find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+
+    server_thread = threading.Thread(target=run_server, args=(port,), daemon=True)
     server_thread.start()
 
-    # 3. Wait for Server
-    if not wait_for_server("http://127.0.0.1:8000"):
+    if not wait_for_server(base_url, server_thread):
         print("Server failed to start. Exiting.")
-        return 
+        return
 
-    # 4. Cache Busting URL
-    timestamp = int(time.time())
-    entry_url = f'http://127.0.0.1:8000/?t={timestamp}'
-
-    # 5. Launch Window
+    entry_url = f"{base_url}/?t={int(time.time())}"
     try:
         webview.create_window(
-            'Astro Framing Assistant',
+            WINDOW_TITLE,
             entry_url,
             width=1400,
             height=900,
             resizable=True,
-            background_color='#111827' 
+            background_color="#111827",
         )
         webview.start(debug=DEBUG)
     except Exception as e:
@@ -103,5 +85,6 @@ def main():
     finally:
         print("Application finished.")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

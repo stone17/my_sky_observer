@@ -113,6 +113,19 @@ async def disable_html_cache(request: Request, call_next):
     return response
 
 
+APP_SIGNATURE = "my-sky-observer"
+
+
+@app.get("/api/health")
+def health():
+    """Lightweight liveness probe. run.py also uses the signature + instance token to
+    make sure it is talking to *this* process and not some other service on the port."""
+    return {
+        "app": APP_SIGNATURE,
+        "instance": os.environ.get("MSO_INSTANCE_TOKEN", ""),
+    }
+
+
 # --- Settings & Profiles Endpoints ---
 @app.get("/api/settings")
 def get_settings():
@@ -1081,10 +1094,19 @@ async def send_to_nina(request: NinaFramingRequest):
 
 
 # --- Static Frontend Mount ---
-static_relative = (
-    "frontend/dist"
-    if hasattr(sys, "_MEIPASS") or os.path.exists("frontend/dist")
-    else "frontend"
-)
-static_dir = get_resource_path(static_relative)
-app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
+# Only the built bundle is served. Serving raw frontend/ sources (the old fallback)
+# produced a broken page; instead, explain how to build when dist/ is missing.
+static_dir = get_resource_path("frontend/dist")
+if os.path.isdir(static_dir):
+    app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
+else:
+    print(f"WARNING: frontend bundle not found at {static_dir}. Run 'npm run build' in frontend/.")
+
+    @app.get("/", include_in_schema=False)
+    def frontend_missing():
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "Frontend bundle not built. Run 'npm ci && npm run build' in the frontend/ folder (or use install.bat / install.sh).",
+            },
+        )

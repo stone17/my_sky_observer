@@ -1,0 +1,3 @@
+# Desktop (pywebview) wrapper used by run.py.
+-r requirements.txt
+pywebview>=5.0,<7

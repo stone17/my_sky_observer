@@ -7,7 +7,11 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      # Named volumes to persist your downloaded images and custom settings
+      # Named volumes to persist your downloaded images and ALL user data
+      # (settings_user.yaml, favorites.yaml, ephemerides.json, user_sky_images.json).
+      # The container runs as uid 10001. Volumes created by older (root) images need
+      # a one-time ownership fix:
+      #   docker run --rm -v mysky_data:/d -v mysky_cache:/c alpine chown -R 10001:10001 /d /c
       - mysky_cache:/app/image_cache
       - mysky_data:/app/data
     restart: unless-stopped

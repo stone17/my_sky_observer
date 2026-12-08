@@ -1,6 +1,7 @@
 import sys
 import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+import copy
 import httpx
 import json
 import asyncio
@@ -21,8 +22,19 @@ from backend.main import (
     invalidate_settings_cache,
     FAVORITES_USER_FILE,
     CACHE_DIR,
+    SETTINGS_USER_FILE,
+    SETTINGS_JSON_LEGACY,
+    USER_DATA_DIR,
 )
+
+# A single TestClient whose lifespan/portal is entered once for the whole session (see
+# setup_and_teardown), instead of spinning up a fresh event loop per request.
 client = TestClient(app)
+
+
+def cache_path_from_url(url: str) -> str:
+    """Map a /cache/... URL returned by the API to its file inside CACHE_DIR."""
+    return os.path.join(CACHE_DIR, url.split("/cache/", 1)[1])
 
 # --- Test Data ---
 TEST_SETTINGS = {
@@ -36,41 +48,16 @@ TEST_SETTINGS = {
 
 @pytest.fixture(scope="session", autouse=True)
 def setup_and_teardown():
-    # Back up user settings so running tests never clobbers the user's real settings_user.yaml
-    backup_file = "settings_user.yaml.pytest_bak"
-    had_user_settings = os.path.exists("settings_user.yaml")
-    if had_user_settings:
-        shutil.copy2("settings_user.yaml", backup_file)
-
-    fav_backup_file = FAVORITES_USER_FILE + ".pytest_bak"
-    had_user_favorites = os.path.exists(FAVORITES_USER_FILE)
-    if had_user_favorites:
-        shutil.copy2(FAVORITES_USER_FILE, fav_backup_file)
-        os.remove(FAVORITES_USER_FILE)
-
-    if os.path.exists("settings.json"):
-        os.remove("settings.json")
-
-    # Save test settings
-    save_settings(TEST_SETTINGS)
-
-    yield
-
-    # Restore original user settings after tests finish
-    if had_user_settings and os.path.exists(backup_file):
-        shutil.move(backup_file, "settings_user.yaml")
-    elif os.path.exists("settings_user.yaml"):
-        os.remove("settings_user.yaml")
-    if os.path.exists(backup_file):
-        os.remove(backup_file)
-
-    if had_user_favorites and os.path.exists(fav_backup_file):
-        os.makedirs(os.path.dirname(os.path.abspath(FAVORITES_USER_FILE)), exist_ok=True)
-        shutil.move(fav_backup_file, FAVORITES_USER_FILE)
-    elif os.path.exists(FAVORITES_USER_FILE):
-        os.remove(FAVORITES_USER_FILE)
-    if os.path.exists(fav_backup_file):
-        os.remove(fav_backup_file)
+    # conftest.py points USER_DATA_DIR / CACHE_DIR at a temp folder, so these writes
+    # never reach the developer's real settings, favorites or image cache.
+    assert "mso-pytest-" in USER_DATA_DIR, "tests must run with an isolated data dir"
+    assert "mso-pytest-" in CACHE_DIR, "tests must run with an isolated image cache"
+    client.__enter__()
+    save_settings(copy.deepcopy(TEST_SETTINGS))
+    try:
+        yield
+    finally:
+        client.__exit__(None, None, None)
 
 def test_get_presets():
     """Tests the /api/presets endpoint."""
@@ -90,7 +77,7 @@ def test_get_settings():
 
 def test_set_settings():
     """Tests writing settings via /api/settings."""
-    new_settings = TEST_SETTINGS.copy()
+    new_settings = copy.deepcopy(TEST_SETTINGS)
     new_settings["telescope"]["focal_length"] = 1200
     
     response = client.post("/api/settings", json=new_settings)
@@ -103,13 +90,12 @@ def test_set_settings():
     
     # Restore original test settings
     save_favorites([], filter_favorites_only=False)
-    save_settings(TEST_SETTINGS)
+    save_settings(copy.deepcopy(TEST_SETTINGS))
 
 
 def test_favorites_user_folder_file_persistence():
     """Verify that favorites are stored in the user folder file and survive restarts."""
-    user_home = os.path.expanduser("~")
-    assert os.path.abspath(FAVORITES_USER_FILE).startswith(os.path.abspath(user_home))
+    assert os.path.abspath(FAVORITES_USER_FILE).startswith(os.path.abspath(USER_DATA_DIR))
 
     # 1. Save via /api/favorites endpoint
     post_res = client.post(
@@ -124,8 +110,8 @@ def test_favorites_user_folder_file_persistence():
 
     # 2. Simulate app restart by invalidating in-memory settings cache and removing local settings_user.yaml
     invalidate_settings_cache()
-    if os.path.exists("settings_user.yaml"):
-        os.remove("settings_user.yaml")
+    if os.path.exists(SETTINGS_USER_FILE):
+        os.remove(SETTINGS_USER_FILE)
 
     # 3. Verify /api/favorites and /api/settings both reload favorites from the user folder file
     fav_res = client.get("/api/favorites")
@@ -141,11 +127,28 @@ def test_favorites_user_folder_file_persistence():
 
     # Clean up back to test state
     save_favorites([], filter_favorites_only=False)
-    save_settings(TEST_SETTINGS)
+    save_settings(copy.deepcopy(TEST_SETTINGS))
+
+def _json_response(payload, status_code=200):
+    resp = Mock()
+    resp.status_code = status_code
+    resp.json.return_value = payload
+    resp.raise_for_status = Mock()
+    return resp
+
 
 def test_geocode_city():
-    """Tests the /api/geocode endpoint with a valid city."""
-    response = client.get("/api/geocode?city=London")
+    """Tests the /api/geocode endpoint with a valid city (Open-Meteo mocked)."""
+    payload = {
+        "results": [
+            {"name": "London", "country": "United Kingdom", "admin1": "England",
+             "latitude": 51.50853, "longitude": -0.12574},
+        ]
+    }
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
+        mock_get.return_value = _json_response(payload)
+        response = client.get("/api/geocode?city=London")
+        assert mock_get.await_args.kwargs["params"]["name"] == "London"
     assert response.status_code == 200
     data = response.json()
     assert isinstance(data, list)
@@ -156,6 +159,7 @@ def test_geocode_city():
     assert "latitude" in data[0]
     assert "longitude" in data[0]
     assert data[0]['name'] == 'London'
+    assert data[0]["latitude"] == 51.5085
 
 def test_geocode_city_invalid():
     """Tests the /api/geocode endpoint with a short/invalid query."""
@@ -177,9 +181,13 @@ def test_nina_framing_endpoint():
         "rotation": 45.0
     }
     
-    # The endpoint is async and attempts to contact localhost:1888.
-    # In this test environment, nothing is listening on 1888.
-    response = client.post("/api/nina/framing", json=payload)
+    # Simulate N.I.N.A. not running (never touch a real localhost:1888 instance).
+    with patch(
+        "httpx.AsyncClient.get",
+        new_callable=AsyncMock,
+        side_effect=httpx.ConnectError("connection refused"),
+    ):
+        response = client.post("/api/nina/framing", json=payload)
     assert response.status_code == 502
     assert "Could not connect to N.I.N.A" in response.json()['detail']
 
@@ -192,20 +200,19 @@ def run_server_for_test():
     import uvicorn
     uvicorn.run("backend.main:app", host="127.0.0.1", port=8000, log_level="info")
 
+@pytest.mark.network
 @pytest.mark.asyncio
 async def test_stream_and_download():
     """
-    Integration test for the /api/stream-objects endpoint.
+    Live integration test for /api/stream-objects (real SkyView downloads).
+    Opt-in only: MSO_RUN_NETWORK_TESTS=1. Uses the isolated temp CACHE_DIR.
     """
-    # 1. CLEANUP: Force delete cache to ensure download triggers
-    if os.path.exists(CACHE_DIR):
-        shutil.rmtree(CACHE_DIR)
-    os.makedirs(CACHE_DIR, exist_ok=True)
-
     TEST_PORT = 8001
-    # Start server in subprocess
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     server_process = subprocess.Popen(
-        ["python", "-c", f"import sys; sys.path.insert(0, '.'); import uvicorn; uvicorn.run('backend.main:app', host='127.0.0.1', port={TEST_PORT})"],
+        [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(TEST_PORT)],
+        cwd=repo_root,
+        env=dict(os.environ),
         stdout=subprocess.DEVNULL, # Suppress server noise in test output
         stderr=subprocess.DEVNULL
     )
@@ -231,7 +238,7 @@ async def test_stream_and_download():
         params = {
             "focal_length": 1200, "sensor_width": 17.5, "sensor_height": 13,
             "latitude": 40.7, "longitude": -74.0, "catalogs": "messier",
-            "sort_key": "size", "download_mode": "all" # Force downloads
+            "sort_key": "size", "download_mode": "all",
         }
 
         async with httpx.AsyncClient(timeout=30) as http_client:
@@ -337,15 +344,14 @@ def test_fetch_custom_image_fov():
     mock_resp.headers = {"Content-Type": "image/jpeg"}
     mock_resp.raise_for_status = Mock()
 
-    def side_effect(url, timeout):
-        # Return different content based on FOV/URL (simplified check)
-        if "Size=5.0000" in url:
-            mock_resp.content = dummy_img_2
-        else:
-            mock_resp.content = dummy_img_1
+    async def side_effect(url, params=None, **kwargs):
+        # Return different content based on the requested FOV
+        size = float((params or {}).get("Size", 0))
+        mock_resp.content = dummy_img_2 if abs(size - 5.0) < 1e-6 else dummy_img_1
         return mock_resp
 
-    with patch("requests.get", side_effect=side_effect):
+    # The backend downloads through httpx.AsyncClient (never requests).
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock, side_effect=side_effect):
         # M45 coordinates
         ra = "03h 47m 24s"
         dec = "+24d 07m 00s"
@@ -363,8 +369,8 @@ def test_fetch_custom_image_fov():
         url2 = resp2.json()["url"]
 
         # Get the file paths from the URLs
-        path1 = url1.replace("/cache/", "image_cache/", 1)
-        path2 = url2.replace("/cache/", "image_cache/", 1)
+        path1 = cache_path_from_url(url1)
+        path2 = cache_path_from_url(url2)
 
         assert os.path.exists(path1)
         assert os.path.exists(path2)
@@ -395,7 +401,7 @@ def test_fetch_custom_image_with_special_chars():
     mock_resp.content = dummy_img
     mock_resp.raise_for_status = Mock()
 
-    with patch("requests.get", return_value=mock_resp):
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_resp):
         # Coordinates with special chars
         ra = "17h 17m 07.3s"
         dec = "+43° 08' 11\""
@@ -405,7 +411,7 @@ def test_fetch_custom_image_with_special_chars():
         assert resp.status_code == 200, f"Request failed: {resp.text}"
         url = resp.json()["url"]
 
-        path = url.replace("/cache/", "image_cache/", 1)
+        path = cache_path_from_url(url)
 
         assert os.path.exists(path)
         assert '"' not in path
@@ -858,7 +864,7 @@ def test_filter_and_object_settings_persistence():
     assert cs["object_settings"]["M42"]["offset_y_pct"] == -8.0
 
     # Restore original test settings
-    save_settings(TEST_SETTINGS)
+    save_settings(copy.deepcopy(TEST_SETTINGS))
 
 
 def test_favorites_only_batch_download_matches_catalog_ids():
@@ -1302,7 +1308,7 @@ def test_image_resolution_persistence_with_active_profile_and_legacy_keys():
     assert "_r2048_" in fov_info["setup_hash"]
 
     # Restore original test settings
-    save_settings(TEST_SETTINGS)
+    save_settings(copy.deepcopy(TEST_SETTINGS))
 
 
 

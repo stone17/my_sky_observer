@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import warnings
 import subprocess
@@ -9,7 +10,8 @@ from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 # Increase recursion limit for complex library analysis
 sys.setrecursionlimit(5000)
 
-CUSTOM_HOOKS_DIR = os.path.join("build", "_pyi_hooks")
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+CUSTOM_HOOKS_DIR = os.path.join(REPO_ROOT, "build", "_pyi_hooks")
 
 HOOK_ASTROPY_CONTENT = """import warnings
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
@@ -57,36 +59,14 @@ def ensure_custom_hooks():
     with open(os.path.join(CUSTOM_HOOKS_DIR, "hook-pandas.io.sql.py"), "w", encoding="utf-8") as f:
         f.write(HOOK_NOOP_CONTENT)
 
-def patch_frontend_dist():
-    print("Patching frontend/dist/index.html...")
-    dist_index = os.path.join("frontend", "dist", "index.html")
-    if not os.path.exists(dist_index): return
-
-    try:
-        with open(dist_index, "r", encoding="utf-8") as f: content = f.read()
-        modified = False
-        style_tag = "<style>html, body { background-color: #111827; margin: 0; padding: 0; height: 100%; overflow: hidden; }</style>"
-        
-        if "background-color: #111827" not in content:
-            content = content.replace("</head>", f"{style_tag}</head>")
-            modified = True
-        
-        if "data-theme=\"dark\"" not in content and "<html" in content:
-            content = content.replace("<html", '<html data-theme="dark"')
-            modified = True
-            
-        if modified:
-            with open(dist_index, "w", encoding="utf-8") as f: f.write(content)
-            print("Patch successful.")
-    except Exception as e: print(f"Patch failed: {e}")
-
 def build_frontend():
     print("Building Frontend...")
-    frontend_dir = os.path.join(os.getcwd(), 'frontend')
+    frontend_dir = os.path.join(REPO_ROOT, 'frontend')
+    # npm is a .cmd shim on Windows; resolve it instead of using shell=True with a list.
+    npm = shutil.which('npm') or 'npm'
     if not os.path.exists(os.path.join(frontend_dir, 'node_modules')):
-        subprocess.check_call(['npm', 'ci', '--ignore-scripts'], cwd=frontend_dir, shell=True)
-    subprocess.check_call(['npm', 'run', 'build'], cwd=frontend_dir, shell=True)
-    patch_frontend_dist()
+        subprocess.check_call([npm, 'ci', '--ignore-scripts'], cwd=frontend_dir)
+    subprocess.check_call([npm, 'run', 'build'], cwd=frontend_dir)
     print("Frontend build complete.")
 
 def collect_package_assets(pkg):
@@ -160,7 +140,8 @@ def build_exe(datas):
         entry_script,
         '--name=MySkyObserver',
         '--onefile',
-        '--console', # Keep console enabled for debugging if it crashes
+        # Windowed by default; pass --console to keep a console for debugging crashes.
+        '--console' if '--console' in sys.argv else '--windowed',
         '--icon=NONE',
         f'--additional-hooks-dir={CUSTOM_HOOKS_DIR}',
     ]
@@ -183,6 +164,8 @@ def build_exe(datas):
     print("Build Complete! Check 'dist/MySkyObserver.exe'")
 
 if __name__ == '__main__':
+    # Data paths below (frontend/dist, catalogs, ...) are repo-relative.
+    os.chdir(REPO_ROOT)
     try:
         # Run frontend build and PyInstaller asset collection in parallel
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -194,3 +177,4 @@ if __name__ == '__main__':
         build_exe(datas)
     except Exception as e:
         print(f"Build Failed: {e}")
+        sys.exit(1)

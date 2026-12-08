@@ -1,0 +1,5 @@
+# Test and packaging tooling. Not installed in the Docker image.
+-r requirements-desktop.txt
+pytest>=8.0,<10
+pytest-asyncio>=0.23,<2
+pyinstaller>=6.0,<7

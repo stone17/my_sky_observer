@@ -1,19 +1,102 @@
 import copy
 import ipaddress
 import json
+import logging
 import os
 import re
+import shutil
 import sys
+import threading
+import time
 import yaml
 
-CACHE_DIR = "image_cache"
-SETTINGS_USER_FILE = "settings_user.yaml"
+logger = logging.getLogger(__name__)
+
+# Repository / install root (the folder holding backend/, frontend/, catalogs/).
+# Resolved from this file so behaviour does not depend on the process CWD.
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IS_FROZEN = bool(getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"))
+
+
+def _resolve_dir(env_var: str, default: str) -> str:
+    value = os.environ.get(env_var, "").strip()
+    return os.path.abspath(os.path.expanduser(value)) if value else os.path.abspath(default)
+
+
+# All mutable user state lives in ONE directory so it can be backed by a single
+# volume (Docker: MSO_DATA_DIR=/app/data) and is never written into the CWD.
+USER_DATA_DIR = _resolve_dir(
+    "MSO_DATA_DIR", os.path.join(os.path.expanduser("~"), ".my_sky_observer")
+)
+# Image cache: overridable; packaged builds keep it in the user data dir, a source
+# checkout keeps it next to the code (where it has always been).
+CACHE_DIR = _resolve_dir(
+    "MSO_CACHE_DIR",
+    os.path.join(USER_DATA_DIR, "image_cache") if IS_FROZEN else os.path.join(APP_ROOT, "image_cache"),
+)
+SETTINGS_USER_FILE = os.path.join(USER_DATA_DIR, "settings_user.yaml")
 SETTINGS_DEFAULT_FILE = "settings_default.yaml"
-SETTINGS_JSON_LEGACY = "settings.json"
+# When MSO_DATA_DIR is set explicitly (Docker, tests) the caller owns the location, so
+# legacy files next to the code are ignored instead of being migrated in.
+_EXPLICIT_DATA_DIR = bool(os.environ.get("MSO_DATA_DIR", "").strip())
+SETTINGS_JSON_LEGACY = os.path.join(
+    USER_DATA_DIR if _EXPLICIT_DATA_DIR else APP_ROOT, "settings.json"
+)
 COMPONENTS_FILE = "components.yaml"
-USER_DATA_DIR = os.path.join(os.path.expanduser("~"), ".my_sky_observer")
 FAVORITES_USER_FILE = os.path.join(USER_DATA_DIR, "favorites.yaml")
 EPHEMERIDES_USER_FILE = os.path.join(USER_DATA_DIR, "ephemerides.json")
+
+# Settings files are read and written from both FastAPI threadpool workers and the
+# event loop; one re-entrant lock serialises cache + file access.
+_settings_lock = threading.RLock()
+
+
+def _legacy_settings_candidates() -> list:
+    """Pre-MSO_DATA_DIR locations of settings_user.yaml (CWD and install root)."""
+    seen, out = set(), []
+    for base in (os.getcwd(), APP_ROOT):
+        path = os.path.abspath(os.path.join(base, "settings_user.yaml"))
+        if path not in seen and path != os.path.abspath(SETTINGS_USER_FILE):
+            seen.add(path)
+            out.append(path)
+    return out
+
+
+def migrate_legacy_settings_file() -> None:
+    """Copy a legacy CWD-relative settings_user.yaml into USER_DATA_DIR once."""
+    if _EXPLICIT_DATA_DIR or os.path.exists(SETTINGS_USER_FILE):
+        return
+    for legacy in _legacy_settings_candidates():
+        if os.path.isfile(legacy):
+            try:
+                os.makedirs(USER_DATA_DIR, exist_ok=True)
+                shutil.copy2(os.path.realpath(legacy), SETTINGS_USER_FILE)
+                logger.info("Migrated settings from %s to %s", legacy, SETTINGS_USER_FILE)
+            except OSError as exc:
+                logger.error("Could not migrate legacy settings %s: %s", legacy, exc)
+            return
+
+
+def atomic_write_text(path: str, text: str) -> None:
+    """Write text atomically. Symlinks are resolved so the link target is replaced,
+    not the link itself."""
+    target = os.path.realpath(path)
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_file = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, target)
+    finally:
+        if os.path.exists(tmp_file):
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
 
 _HOSTNAME_RE = re.compile(
     r"^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?"
@@ -66,7 +149,7 @@ _settings_cache = {
 def get_resource_path(relative_path: str) -> str:
     if hasattr(sys, "_MEIPASS"):
         return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(os.path.abspath("."), relative_path)
+    return os.path.join(APP_ROOT, relative_path)
 
 
 def _get_file_mtime(path: str):
@@ -77,6 +160,11 @@ def _get_file_mtime(path: str):
 
 
 def invalidate_settings_cache():
+    with _settings_lock:
+        _invalidate_settings_cache_locked()
+
+
+def _invalidate_settings_cache_locked():
     _settings_cache["user_file"] = None
     _settings_cache["user_mtime"] = None
     _settings_cache["legacy_mtime"] = None
@@ -112,8 +200,8 @@ def load_favorites(favorites_file: str = None) -> dict:
                 result["favorites"] = _normalize_favorites_list(data.get("favorites", []))
                 if "filter_favorites_only" in data:
                     result["filter_favorites_only"] = bool(data["filter_favorites_only"])
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to read favorites file %s: %s", favorites_file, exc)
     return result
 
 
@@ -135,20 +223,15 @@ def save_favorites(
         "favorites": norm_favs,
         "filter_favorites_only": eff_filter,
     }
-    parent_dir = os.path.dirname(os.path.abspath(favorites_file))
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_file = f"{favorites_file}.tmp"
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        yaml.dump(payload, f, default_flow_style=False)
-    os.replace(tmp_file, favorites_file)
+    with _settings_lock:
+        atomic_write_text(favorites_file, yaml.dump(payload, default_flow_style=False))
 
-    if _settings_cache["data"] is not None:
-        cs = _settings_cache["data"].setdefault("client_settings", {})
-        cs["favorites"] = list(norm_favs)
-        cs["filter_favorites_only"] = eff_filter
-        _settings_cache["favorites_file"] = favorites_file
-        _settings_cache["favorites_mtime"] = _get_file_mtime(favorites_file)
+        if _settings_cache["data"] is not None:
+            cs = _settings_cache["data"].setdefault("client_settings", {})
+            cs["favorites"] = list(norm_favs)
+            cs["filter_favorites_only"] = eff_filter
+            _settings_cache["favorites_file"] = favorites_file
+            _settings_cache["favorites_mtime"] = _get_file_mtime(favorites_file)
 
     return payload
 
@@ -160,19 +243,14 @@ def load_ephemerides() -> list:
                 data = json.load(f)
             if isinstance(data, list):
                 return data
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to read ephemerides file %s: %s", EPHEMERIDES_USER_FILE, exc)
     return []
 
 
 def save_ephemerides(ephemerides: list) -> list:
-    parent_dir = os.path.dirname(os.path.abspath(EPHEMERIDES_USER_FILE))
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_file = f"{EPHEMERIDES_USER_FILE}.tmp"
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(ephemerides, f, indent=2)
-    os.replace(tmp_file, EPHEMERIDES_USER_FILE)
+    with _settings_lock:
+        atomic_write_text(EPHEMERIDES_USER_FILE, json.dumps(ephemerides, indent=2))
     return ephemerides
 
 
@@ -274,12 +352,33 @@ def _sanitize_profiles_dict(settings: dict) -> None:
                     p.pop(non_prof_key, None)
 
 
+def _quarantine_corrupt_file(path: str, exc: Exception) -> None:
+    """Move an unreadable settings file aside so a later save cannot overwrite the
+    user's only copy with factory defaults."""
+    backup = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+    try:
+        shutil.copy2(os.path.realpath(path), backup)
+        logger.error(
+            "Could not parse %s (%s). Falling back to defaults; the unreadable file "
+            "was preserved as %s.", path, exc, backup,
+        )
+    except OSError as copy_exc:
+        logger.error("Could not parse %s (%s) and backing it up failed: %s", path, exc, copy_exc)
+
+
 def load_settings(
     user_file: str = SETTINGS_USER_FILE,
     default_file: str = SETTINGS_DEFAULT_FILE,
     legacy_file: str = SETTINGS_JSON_LEGACY,
     favorites_file: str = None,
 ) -> dict:
+    with _settings_lock:
+        return _load_settings_locked(user_file, default_file, legacy_file, favorites_file)
+
+
+def _load_settings_locked(user_file, default_file, legacy_file, favorites_file) -> dict:
+    if user_file == SETTINGS_USER_FILE:
+        migrate_legacy_settings_file()
     if favorites_file is None:
         favorites_file = FAVORITES_USER_FILE
     current_mtime = _get_file_mtime(user_file)
@@ -299,31 +398,36 @@ def load_settings(
     default_path = get_resource_path(default_file)
     if os.path.exists(default_path):
         try:
-            with open(default_path, "r") as f:
+            with open(default_path, "r", encoding="utf-8") as f:
                 settings = yaml.safe_load(f) or {}
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to read default settings %s: %s", default_path, exc)
 
     migrated_from_legacy = False
     user_override_source = None
     if os.path.exists(user_file):
+        user = None
         try:
-            with open(user_file, "r") as f:
+            with open(user_file, "r", encoding="utf-8") as f:
                 user = yaml.safe_load(f) or {}
-                user_override_source = user
-                for k, v in user.items():
-                    if k == "profiles" and isinstance(v, dict):
-                        settings["profiles"] = v
-                    elif (
-                        isinstance(v, dict)
-                        and k in settings
-                        and isinstance(settings[k], dict)
-                    ):
-                        settings[k].update(v)
-                    else:
-                        settings[k] = v
-        except Exception:
-            pass
+            if not isinstance(user, dict):
+                raise ValueError(f"top-level YAML must be a mapping, got {type(user).__name__}")
+        except Exception as exc:
+            user = None
+            _quarantine_corrupt_file(user_file, exc)
+        if user is not None:
+            user_override_source = user
+            for k, v in user.items():
+                if k == "profiles" and isinstance(v, dict):
+                    settings["profiles"] = v
+                elif (
+                    isinstance(v, dict)
+                    and k in settings
+                    and isinstance(settings[k], dict)
+                ):
+                    settings[k].update(v)
+                else:
+                    settings[k] = v
     elif os.path.exists(legacy_file):
         try:
             with open(legacy_file, "r") as f:
@@ -341,8 +445,8 @@ def load_settings(
                     else:
                         settings[k] = v
                 migrated_from_legacy = True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to read legacy settings %s: %s", legacy_file, exc)
 
     if "profiles" not in settings or settings["profiles"] is None:
         settings["profiles"] = {}
@@ -375,8 +479,8 @@ def load_settings(
                     filter_favorites_only=existing_filter,
                     favorites_file=favorites_file,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error("Failed to migrate favorites to %s: %s", favorites_file, exc)
 
     if migrated_from_legacy:
         save_settings(settings, user_file=user_file, favorites_file=favorites_file)
@@ -397,6 +501,11 @@ def save_settings(
     user_file: str = SETTINGS_USER_FILE,
     favorites_file: str = None,
 ):
+    with _settings_lock:
+        _save_settings_locked(settings, user_file, favorites_file)
+
+
+def _save_settings_locked(settings: dict, user_file: str, favorites_file: str):
     if favorites_file is None:
         favorites_file = FAVORITES_USER_FILE
 
@@ -413,8 +522,8 @@ def save_settings(
                 filter_favorites_only=cs.get("filter_favorites_only"),
                 favorites_file=favorites_file,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to save favorites to %s: %s", favorites_file, exc)
     elif os.path.exists(favorites_file):
         fav_data = load_favorites(favorites_file=favorites_file)
         settings.setdefault("client_settings", {})["favorites"] = fav_data["favorites"]
@@ -425,8 +534,7 @@ def save_settings(
     _normalize_image_server_settings(settings)
     _sanitize_profiles_dict(settings)
 
-    with open(user_file, "w") as f:
-        yaml.dump(settings, f, default_flow_style=False)
+    atomic_write_text(user_file, yaml.dump(settings, default_flow_style=False))
     _settings_cache["user_file"] = user_file
     _settings_cache["user_mtime"] = _get_file_mtime(user_file)
     _settings_cache["legacy_mtime"] = _get_file_mtime(SETTINGS_JSON_LEGACY)
@@ -470,8 +578,8 @@ def load_presets(components_file: str = COMPONENTS_FILE) -> dict:
     comp_path = get_resource_path(components_file)
     if os.path.exists(comp_path):
         try:
-            with open(comp_path, "r") as f:
+            with open(comp_path, "r", encoding="utf-8") as f:
                 return yaml.safe_load(f) or {}
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to read components file %s: %s", comp_path, exc)
     return {}
