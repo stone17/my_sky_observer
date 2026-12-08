@@ -726,3 +726,24 @@ def test_large_and_non_8bit_images_get_capped_webp_previews(tmp_path):
 
     small = mgr.resolve_served_image_path(by_name["small_rgb.jpg"]["id"], str(photo_dir))
     assert small == str(photo_dir / "small_rgb.jpg")
+
+
+def test_linear_float_stack_with_negative_outlier_is_still_stretched():
+    """A single negative calibration pixel must not change how a linear stack is stretched."""
+    import numpy as np
+    from backend.user_images_service import _astro_array_to_uint8_rgb
+
+    rng = np.random.default_rng(0)
+    clean = (0.002 + 0.0005 * rng.standard_normal((300, 300))).astype(np.float32)
+    stars = rng.integers(0, 300, size=(900, 2))
+    clean[stars[:, 0], stars[:, 1]] = rng.uniform(0.5, 1.0, size=900).astype(np.float32)
+
+    with_outlier = clean.copy()
+    with_outlier[0, 0] = -0.2  # negative border / calibration pixel
+
+    ref = _astro_array_to_uint8_rgb(clean)
+    out = _astro_array_to_uint8_rgb(with_outlier)
+    assert out.shape == (300, 300, 3)
+    # Same MTF-stretched background as without the outlier (was skipped before the fix).
+    assert abs(float(np.median(out)) - float(np.median(ref))) <= 3
+    assert 15 < float(np.median(out)) < 80

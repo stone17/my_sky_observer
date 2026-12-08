@@ -12,7 +12,7 @@ import {
     makeTangentBasis
 } from '../utils/skyAtlas.js';
 import {
-    computeLstDeg,
+    computeLstJ2000Deg,
     parseObserverLocation,
     resolveObservingEvening,
     resolveLiveTonightEveningKey
@@ -297,7 +297,8 @@ const formatAzCompass = (azDeg) => {
 const makeHorizontalBasis = (latDeg, lonDeg, timeMs) => {
     const clampedLat = Math.max(-89.999, Math.min(89.999, latDeg));
     const phi = clampedLat * DEG2RAD;
-    const theta = computeLstDeg(timeMs, lonDeg) * DEG2RAD;
+    // Stars/catalog are J2000; refer the sidereal angle to the J2000 equinox.
+    const theta = computeLstJ2000Deg(timeMs, lonDeg) * DEG2RAD;
     const sinP = Math.sin(phi);
     const cosP = Math.cos(phi);
     const sinT = Math.sin(theta);

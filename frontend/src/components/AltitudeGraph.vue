@@ -12,13 +12,15 @@ import {
     resolveObservingEvening,
     resolveLiveTonightEveningKey,
     computeLstDeg,
+    altitudeOfJ2000,
     computeSolarEquatorial,
     computeLunarAltitudeDeg,
     computeNightEphemerisForEvening,
     buildNightTimesFromEphemeris,
     doesGraphMatchEvening,
     doesNightTimesMatchEvening,
-    resolveSessionRangeForEvening
+    resolveSessionRangeForEvening,
+    shiftEvening
 } from '../utils/observingTime.js';
 
 const props = defineProps([
@@ -140,18 +142,13 @@ const baseGraphTimeline = computed(() => {
             const { lat, lon } = observerCoords.value;
             const raDeg = wrapRaDeg(parseFloat(props.object.ra) || 0);
             const decDeg = Math.max(-89.999, Math.min(89.999, parseFloat(props.object.dec) || 0));
-            const sinLat = Math.sin(lat * DEG2RAD);
-            const cosLat = Math.cos(lat * DEG2RAD);
-            const sinDec = Math.sin(decDeg * DEG2RAD);
-            const cosDec = Math.cos(decDeg * DEG2RAD);
 
             const steps = 50;
             const out = new Array(steps);
             for (let i = 0; i < steps; i++) {
                 const ms = startMs + (i / (steps - 1)) * (endMs - startMs);
-                const haRad = (computeLstDeg(ms, lon) - raDeg) * DEG2RAD;
-                const sinAlt = sinLat * sinDec + cosLat * cosDec * Math.cos(haRad);
-                const alt = Math.asin(Math.max(-1.0, Math.min(1.0, sinAlt))) * RAD2DEG;
+                // Catalog RA/Dec are J2000: use the precession-corrected zenith.
+                const alt = altitudeOfJ2000(raDeg, decDeg, ms, lat, lon);
                 out[i] = {
                     time: new Date(ms).toISOString(),
                     ms,
@@ -199,18 +196,11 @@ const effectiveAltitudeGraph = computed(() => {
     const { lat, lon } = observerCoords.value;
     const raDeg = wrapRaDeg(Number(props.customCoords.ra));
     const decRad = Math.max(-89.999, Math.min(89.999, Number(props.customCoords.dec))) * DEG2RAD;
-    const latRad = lat * DEG2RAD;
-    const sinLat = Math.sin(latRad);
-    const cosLat = Math.cos(latRad);
-    const sinDec = Math.sin(decRad);
-    const cosDec = Math.cos(decRad);
 
     const out = new Array(timeline.length);
     for (let i = 0; i < timeline.length; i++) {
         const item = timeline[i];
-        const haRad = (computeLstDeg(item.ms, lon) - raDeg) * DEG2RAD;
-        const sinAlt = sinLat * sinDec + cosLat * cosDec * Math.cos(haRad);
-        const alt = Math.asin(Math.max(-1.0, Math.min(1.0, sinAlt))) * RAD2DEG;
+        const alt = altitudeOfJ2000(raDeg, decRad * RAD2DEG, item.ms, lat, lon);
         out[i] = {
             time: item.time,
             ms: item.ms,
@@ -400,9 +390,26 @@ const moonPath = computed(() => {
     return getPath(effectiveMoonGraph.value, true);
 });
 
+// The Sun chart spans the DAYTIME of the evening date, so its dawn twilight belongs
+// to the previous night and its dusk twilight to the current one.
+const previousNightTimes = computed(() => {
+    if (!isSolarDaytimeChart.value || !observerCoords.value || !activeEvening.value) return null;
+    const prev = shiftEvening(activeEvening.value, -1);
+    const eph = computeNightEphemerisForEvening(prev.year, prev.month0, prev.day, observerCoords.value.lat, observerCoords.value.lon);
+    return eph ? buildNightTimesFromEphemeris(eph) : null;
+});
+
 const nightZones = computed(() => {
-    const nt = effectiveNightTimes.value;
-    if (!nt) return [];
+    const current = effectiveNightTimes.value;
+    if (!current) return [];
+    const prev = previousNightTimes.value;
+    const zoneSets = isSolarDaytimeChart.value && prev ? [prev, current] : [current];
+    const allZones = [];
+    for (const nt of zoneSets) allZones.push(...buildTwilightZones(nt));
+    return allZones;
+});
+
+const buildTwilightZones = (nt) => {
 
     const zones = [];
     const mapZone = (key, color, opacity, label) => {
@@ -425,7 +432,7 @@ const nightZones = computed(() => {
     mapZone('civil_morn', '#3b82f6', 0.2, 'Civil');
 
     return zones;
-});
+};
 
 const timeWindowInfo = computed(() => {
     return resolveEffectiveTimeWindow(props.clientSettings, effectiveNightTimes.value);

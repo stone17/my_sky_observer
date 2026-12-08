@@ -2,9 +2,12 @@
 import { ref, computed } from 'vue';
 import {
     formatLocalClock,
-    formatDateInputYmd,
     formatObsDateBadge,
     resolveObservingEvening,
+    eveningFromKey,
+    shiftEvening,
+    eveningDayDiff,
+    timeInEvening,
     parseObserverLocation,
     computeNightEphemerisForEvening,
     resolveSessionRangeForEvening,
@@ -105,14 +108,14 @@ const formattedObsTime = computed(() => formatLocalClock(props.effectiveTimeMs))
 const formattedObsDate = computed(() =>
     formatObsDateBadge(props.effectiveTimeMs, props.liveNowMs)
 );
-const dateInputValue = computed(() => formatDateInputYmd(props.effectiveTimeMs));
+// The date picker and the +/-Nd badge refer to the observing EVENING (the night
+// that starts on that date), not the calendar date of the scrubbed clock time,
+// so scrubbing past midnight no longer shows a false "+1d".
+const dateInputValue = computed(() => observingEvening.value.key);
 
 const dayOffsetFromToday = computed(() => {
-    const todayNoon = new Date(props.liveNowMs);
-    todayNoon.setHours(12, 0, 0, 0);
-    const obsNoon = new Date(props.effectiveTimeMs);
-    obsNoon.setHours(12, 0, 0, 0);
-    return Math.round((obsNoon.getTime() - todayNoon.getTime()) / 86400000);
+    const tonight = resolveObservingEvening(true, props.liveNowMs, props.liveNowMs);
+    return eveningDayDiff(tonight, observingEvening.value);
 });
 
 const dayOffsetText = computed(() => {
@@ -140,30 +143,14 @@ const stepObsTime = (deltaMinutes) => {
 };
 
 const stepObsDays = (deltaDays) => {
-    const dt = new Date(props.effectiveTimeMs);
-    dt.setDate(dt.getDate() + deltaDays);
-    emitScrubTime(dt.getTime());
+    const target = shiftEvening(observingEvening.value, deltaDays);
+    emitScrubTime(timeInEvening(target, props.effectiveTimeMs));
 };
 
 const onDateInputChange = (e) => {
-    const raw = e.target?.value;
-    if (!raw || typeof raw !== 'string') return;
-    const parts = raw.split('-').map(Number);
-    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return;
-    const [year, month, day] = parts;
-
-    const cur = new Date(props.effectiveTimeMs);
-    const next = new Date(
-        year,
-        month - 1,
-        day,
-        cur.getHours(),
-        cur.getMinutes(),
-        cur.getSeconds(),
-        0
-    );
-    if (!Number.isFinite(next.getTime())) return;
-    emitScrubTime(next.getTime());
+    const target = eveningFromKey(e.target?.value);
+    if (!target) return;
+    emitScrubTime(timeInEvening(target, props.effectiveTimeMs));
 };
 
 const openDatePicker = () => {

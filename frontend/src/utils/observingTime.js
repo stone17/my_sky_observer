@@ -85,6 +85,49 @@ export const resolveObservingEvening = (isLiveTime, liveNowMs, effectiveTimeMs) 
     return getObservingEveningDate(effectiveTimeMs);
 };
 
+const eveningFromLocalDate = (dt) => {
+    const year = dt.getFullYear();
+    const month0 = dt.getMonth();
+    const day = dt.getDate();
+    const key = `${year}-${String(month0 + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    return { year, month0, day, key };
+};
+
+/** Evening record for a "YYYY-MM-DD" key (or null). */
+export const eveningFromKey = (key) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || '').trim());
+    if (!m) return null;
+    return eveningFromLocalDate(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12));
+};
+
+/** Calendar-day step (DST-safe: uses setDate semantics, never 86 400 000 ms). */
+export const shiftEvening = (evening, deltaDays) =>
+    eveningFromLocalDate(new Date(evening.year, evening.month0, evening.day + deltaDays, 12));
+
+/** Whole calendar days from evening a to evening b (DST independent). */
+export const eveningDayDiff = (a, b) =>
+    Math.round(
+        (Date.UTC(b.year, b.month0, b.day) - Date.UTC(a.year, a.month0, a.day)) / 86400000
+    );
+
+/**
+ * A timestamp inside `evening`'s night that keeps the wall-clock time of refMs.
+ * Afternoon/evening clock times land on the evening date, post-midnight times on the
+ * following morning, so the result always resolves back to `evening` with the
+ * non-live noon rule (getObservingEveningDate). This keeps "+1d" from being a
+ * no-op in the morning and the date picker from landing one day early after midnight.
+ */
+export const timeInEvening = (evening, refMs) => {
+    const ref = new Date(refMs);
+    const h = ref.getHours();
+    const dayOffset = h < 12 ? 1 : 0;
+    let dt = new Date(evening.year, evening.month0, evening.day + dayOffset, h, ref.getMinutes(), ref.getSeconds(), 0);
+    if (getObservingEveningDate(dt.getTime()).key !== evening.key) {
+        dt = new Date(evening.year, evening.month0, evening.day, 22, 0, 0, 0);
+    }
+    return dt.getTime();
+};
+
 export const resolveLiveTonightEveningKey = (liveNowMs = Date.now()) => {
     return resolveObservingEvening(true, liveNowMs, liveNowMs).key;
 };
@@ -118,6 +161,76 @@ export const computeLstDeg = (timeMs, lonDeg) => {
         0.000387933 * T * T -
         (T * T * T) / 38710000.0;
     return wrapRaDeg(gmst + lonDeg);
+};
+
+/**
+ * IAU 1976 precession matrix P (J2000 -> equinox of date). Element `ab` is P[a][b];
+ * P^T maps equinox-of-date vectors back to J2000.
+ */
+export const precessionMatrixJ2000ToDate = (timeMs) => {
+    const T = (timeMs / 86400000.0 + 2440587.5 - 2451545.0) / 36525.0;
+    const zetaRad = ((2306.2181 * T + 0.30188 * T * T + 0.017998 * T * T * T) / 3600.0) * DEG2RAD;
+    const zRad = ((2306.2181 * T + 1.09468 * T * T + 0.018203 * T * T * T) / 3600.0) * DEG2RAD;
+    const thetaRad = ((2004.3109 * T - 0.42665 * T * T - 0.041833 * T * T * T) / 3600.0) * DEG2RAD;
+    const cZeta = Math.cos(zetaRad);
+    const sZeta = Math.sin(zetaRad);
+    const cZ = Math.cos(zRad);
+    const sZ = Math.sin(zRad);
+    const cTheta = Math.cos(thetaRad);
+    const sTheta = Math.sin(thetaRad);
+    return {
+        xx: cZeta * cTheta * cZ - sZeta * sZ,
+        xy: -sZeta * cTheta * cZ - cZeta * sZ,
+        xz: -sTheta * cZ,
+        yx: cZeta * cTheta * sZ + sZeta * cZ,
+        yy: -sZeta * cTheta * sZ + cZeta * cZ,
+        yz: -sTheta * sZ,
+        zx: cZeta * sTheta,
+        zy: -sZeta * sTheta,
+        zz: cTheta
+    };
+};
+
+/**
+ * Observer zenith unit vector expressed in the J2000 frame. Catalog RA/Dec are J2000
+ * while sidereal time is equinox-of-date; dotting J2000 object vectors with this
+ * vector gives sin(altitude) without the ~0.37 deg (2026) precession error of
+ * subtracting J2000 RA from LST directly.
+ */
+export const zenithJ2000 = (timeMs, latDeg, lonDeg) => {
+    const lat = Math.max(-89.999, Math.min(89.999, latDeg)) * DEG2RAD;
+    const lst = computeLstDeg(timeMs, lonDeg) * DEG2RAD;
+    const cl = Math.cos(lat);
+    const zx = cl * Math.cos(lst);
+    const zy = cl * Math.sin(lst);
+    const zz = Math.sin(lat);
+    const P = precessionMatrixJ2000ToDate(timeMs);
+    return {
+        x: P.xx * zx + P.yx * zy + P.zx * zz,
+        y: P.xy * zx + P.yy * zy + P.zy * zz,
+        z: P.xz * zx + P.yz * zy + P.zz * zz
+    };
+};
+
+/** Altitude (deg) of a J2000 RA/Dec position at timeMs for the given observer. */
+export const altitudeOfJ2000 = (raDeg, decDeg, timeMs, latDeg, lonDeg) => {
+    const zen = zenithJ2000(timeMs, latDeg, lonDeg);
+    const a = raDeg * DEG2RAD;
+    const d = decDeg * DEG2RAD;
+    const cd = Math.cos(d);
+    const sinAlt = cd * Math.cos(a) * zen.x + cd * Math.sin(a) * zen.y + Math.sin(d) * zen.z;
+    return Math.asin(Math.max(-1.0, Math.min(1.0, sinAlt))) * RAD2DEG;
+};
+
+/**
+ * Local sidereal angle referred to the J2000 equinox (deg): LST minus the dominant
+ * precession-in-RA term (zeta + z). Used where a full basis rotation is not
+ * practical (Sky Map camera basis); residual error is the ~0.15 deg theta tilt.
+ */
+export const computeLstJ2000Deg = (timeMs, lonDeg) => {
+    const T = (timeMs / 86400000.0 + 2440587.5 - 2451545.0) / 36525.0;
+    const zetaPlusZArcsec = 4612.4362 * T + 1.39656 * T * T + 0.036201 * T * T * T;
+    return wrapRaDeg(computeLstDeg(timeMs, lonDeg) - zetaPlusZArcsec / 3600.0);
 };
 
 export const computeSolarEquatorial = (timeMs) => {
@@ -687,6 +800,7 @@ export const computeCatalogVisibilityHours = ({
 
     const bx = new Float32Array(numSamples);
     const by = new Float32Array(numSamples);
+    const bz = new Float32Array(numSamples);
     let activeSamples = 0;
 
     const sMin = twActive ? timeWindow.startMin : 0;
@@ -700,9 +814,10 @@ export const computeCatalogVisibilityHours = ({
             const inWin = sMin <= eMin ? mins >= sMin && mins <= eMin : mins >= sMin || mins <= eMin;
             if (!inWin) continue;
         }
-        const lstRad = computeLstDeg(tMs, lon) * DEG2RAD;
-        bx[activeSamples] = cosLat * Math.cos(lstRad);
-        by[activeSamples] = cosLat * Math.sin(lstRad);
+        const zen = zenithJ2000(tMs, lat, lon);
+        bx[activeSamples] = zen.x;
+        by[activeSamples] = zen.y;
+        bz[activeSamples] = zen.z;
         activeSamples++;
     }
 
@@ -714,6 +829,10 @@ export const computeCatalogVisibilityHours = ({
 
     const maxPossibleHours = Math.round(activeSamples * stepHours * 10) / 10;
     const { sinDec, cosDec, cosDecCosRa, cosDecSinRa, valid } = trigTable;
+    // Culmination shortcuts ignore precession, so only use them outside a 0.6 deg
+    // safety band around minAlt; everything near the limit takes the exact path.
+    const sinRejectAlt = Math.sin(Math.max(-90, minAlt - 0.6) * DEG2RAD);
+    const sinAcceptAlt = Math.sin(Math.min(90, minAlt + 0.6) * DEG2RAD);
 
     for (let i = 0; i < n; i++) {
         if (!valid[i]) continue;
@@ -723,21 +842,22 @@ export const computeCatalogVisibilityHours = ({
         const cosLatCosDec = cosLat * cd;
 
         // Fast culmination reject: object never reaches minAlt at any hour angle
-        if (sinLatSinDec + cosLatCosDec < sinMinAlt) {
+        if (sinLatSinDec + cosLatCosDec < sinRejectAlt) {
             hours[i] = 0;
             continue;
         }
         // Fast circumpolar accept: object stays above minAlt for all hour angles
-        if (sinLatSinDec - cosLatCosDec >= sinMinAlt) {
+        if (sinLatSinDec - cosLatCosDec >= sinAcceptAlt) {
             hours[i] = maxPossibleHours;
             continue;
         }
 
         const cx = cosDecCosRa[i];
         const cy = cosDecSinRa[i];
+        const cz = sinDec[i];
         let count = 0;
         for (let k = 0; k < activeSamples; k++) {
-            if (sinLatSinDec + cx * bx[k] + cy * by[k] >= sinMinAlt) {
+            if (cz * bz[k] + cx * bx[k] + cy * by[k] >= sinMinAlt) {
                 count++;
             }
         }
@@ -790,19 +910,21 @@ export const computeCatalogNightPeakAltitude = ({ trigTable, evening, observerLo
         const stepMs = (endMs - startMs) / (numSamples - 1);
         const bx = new Float32Array(numSamples);
         const by = new Float32Array(numSamples);
+        const bz = new Float32Array(numSamples);
         for (let k = 0; k < numSamples; k++) {
-            const lstRad = computeLstDeg(startMs + k * stepMs, lon) * DEG2RAD;
-            bx[k] = cosLat * Math.cos(lstRad);
-            by[k] = cosLat * Math.sin(lstRad);
+            const zen = zenithJ2000(startMs + k * stepMs, lat, lon);
+            bx[k] = zen.x;
+            by[k] = zen.y;
+            bz[k] = zen.z;
         }
         for (let i = 0; i < n; i++) {
             if (!valid[i]) continue;
-            const base = sinLat * sinDec[i];
+            const cz = sinDec[i];
             const cx = cosDecCosRa[i];
             const cy = cosDecSinRa[i];
             let best = -1;
             for (let k = 0; k < numSamples; k++) {
-                const v = base + cx * bx[k] + cy * by[k];
+                const v = cz * bz[k] + cx * bx[k] + cy * by[k];
                 if (v > best) best = v;
             }
             peak[i] = Math.round(Math.asin(Math.max(-1, Math.min(1, best))) * RAD2DEG * 10) / 10;
@@ -850,15 +972,17 @@ export const buildSessionSparklineBasis = (evening, observerLocation) => {
     const cosLat = Math.cos(clampedLat * DEG2RAD);
     const bx = new Float32Array(numPts);
     const by = new Float32Array(numPts);
+    const bz = new Float32Array(numPts);
 
     for (let k = 0; k < numPts; k++) {
-        const lstRad = computeLstDeg(startMs + k * stepMs, lon) * DEG2RAD;
-        bx[k] = cosLat * Math.cos(lstRad);
-        by[k] = cosLat * Math.sin(lstRad);
+        const zen = zenithJ2000(startMs + k * stepMs, lat, lon);
+        bx[k] = zen.x;
+        by[k] = zen.y;
+        bz[k] = zen.z;
     }
 
     lastSparkBasisKey = key;
-    lastSparkBasis = { key, numPts, sinLat, bx, by };
+    lastSparkBasis = { key, numPts, sinLat, bx, by, bz };
     sparklinePathCache.clear();
     return lastSparkBasis;
 };
@@ -879,16 +1003,16 @@ export const computeObjectSparklinePath = (obj, basis) => {
 
     const raRad = ra * DEG2RAD;
     const decRad = dec * DEG2RAD;
-    const sinLatSinDec = basis.sinLat * Math.sin(decRad);
+    const cz = Math.sin(decRad);
     const cd = Math.cos(decRad);
     const cx = cd * Math.cos(raRad);
     const cy = cd * Math.sin(raRad);
 
-    const { numPts, bx, by } = basis;
+    const { numPts, bx, by, bz } = basis;
     const invSpan = 100.0 / (numPts - 1);
     let d = 'M 0,40';
     for (let k = 0; k < numPts; k++) {
-        const sinAlt = Math.max(-1.0, Math.min(1.0, sinLatSinDec + cx * bx[k] + cy * by[k]));
+        const sinAlt = Math.max(-1.0, Math.min(1.0, cz * bz[k] + cx * bx[k] + cy * by[k]));
         const altDeg = Math.max(0.0, Math.asin(sinAlt) * RAD2DEG);
         const x = (k * invSpan).toFixed(1);
         const y = (40.0 - (altDeg / 90.0) * 40.0).toFixed(1);

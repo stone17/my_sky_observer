@@ -981,12 +981,17 @@ def _astro_array_to_uint8_rgb(raw_arr: np.ndarray) -> np.ndarray:
     elif arr.dtype == np.uint32:
         norm = f / 4294967295.0
     else:
-        f_min = float(np.min(f))
-        f_max = float(np.max(f))
+        # Robust range from the 0.1 / 99.9 percentiles of a subsample: a single negative
+        # calibration/border pixel (or a hot pixel) must not compress the sky background
+        # and defeat the linear-stack detection + MTF stretch below.
+        f_step = max(1, int(math.sqrt((f.shape[0] * f.shape[1]) / 250000.0)))
+        f_sample = f[::f_step, ::f_step]
+        f_min = float(np.percentile(f_sample, 0.1))
+        f_max = float(np.percentile(f_sample, 99.9))
         if 0.0 <= f_min and f_max <= 1.05 and f_max > 0.0:
             norm = np.clip(f, 0.0, 1.0)
         elif f_max > f_min:
-            norm = (f - f_min) / (f_max - f_min)
+            norm = np.clip((f - f_min) / (f_max - f_min), 0.0, 1.0)
         else:
             norm = np.zeros_like(f, dtype=np.float32)
 
