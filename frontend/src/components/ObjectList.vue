@@ -212,10 +212,6 @@ const toggleFavorite = (name) => {
     emit('update-client-settings', updated);
 };
 
-const toggleFavoritesFilter = () => {
-    setViewMode(activeViewMode.value === 'favorites' ? 'dso' : 'favorites');
-};
-
 const scrollListToTop = () => {
     nextTick(() => {
         if (scrollableListRef.value) {

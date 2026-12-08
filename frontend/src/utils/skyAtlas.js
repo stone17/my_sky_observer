@@ -16,7 +16,6 @@ import {
 export { makeTangentBasis };
 
 const DEG2RAD = Math.PI / 180.0;
-const RAD2DEG = 180.0 / Math.PI;
 
 export const skyAtlasVersion = ref(0);
 export const skyAtlasReady = ref(false);
@@ -944,8 +943,8 @@ export const getAtlasThumbnailSnapshot = (
     const canvas = getSharedThumbCanvas();
     if (!canvas) return null;
 
-    let tilesToDraw = [];
-    let isComplete = true;
+    let tilesToDraw;
+    let isComplete;
 
     if (skyAtlasSectorMode.value) {
         const a = ra * DEG2RAD;

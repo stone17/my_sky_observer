@@ -614,7 +614,7 @@ const extractCdFromKvJs = (kv) => {
     return { ra0, dec0, crpix1, crpix2, cdMat };
 };
 
-const parseIniOrWcsSidecarJs = (text, isWcs, widthPx, heightPx) => {
+export const parseIniOrWcsSidecarJs = (text, isWcs, widthPx, heightPx) => {
     const kv = {};
     let refW = widthPx;
     let refH = heightPx;
@@ -742,7 +742,7 @@ const parseXmpAvmJs = (xmlText, widthPx, heightPx) => {
         crpix2 = 0.5 * (baseH + 1);
     }
 
-    let cdMat = null;
+    let cdMat;
     const cdVals = (props['Spatial.CDMatrix'] || []).map(parseFloat);
     if (cdVals.length >= 4 && cdVals.slice(0, 4).every(Number.isFinite)) {
         cdMat = [
@@ -811,19 +811,19 @@ const measureBlobImageDims = (blobUrl) =>
 
 const matchCatalogByFilenameJs = (filename, catalogObjects, settings, widthPx, heightPx) => {
     if (!Array.isArray(catalogObjects) || catalogObjects.length === 0) return null;
-    const stem = filename.replace(/\.[^.]+$/, '').replace(/[_\-]+/g, ' ');
+    const stem = filename.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
     const m = stem.match(
-        /(?:^|[^A-Za-z0-9])(M\s*\d{1,3}|NGC\s*\d{1,4}[A-Za-z]?|IC\s*\d{1,4}[A-Za-z]?|SH\s*2[\s\-_]*\d{1,3}|LDN\s*\d{1,4}|LBN\s*\d{1,4}|B\s*\d{1,3}|VDB\s*\d{1,3}|C\s*\d{1,3})(?:$|[^A-Za-z0-9])/i
+        /(?:^|[^A-Za-z0-9])(M\s*\d{1,3}|NGC\s*\d{1,4}[A-Za-z]?|IC\s*\d{1,4}[A-Za-z]?|SH\s*2[\s_-]*\d{1,3}|LDN\s*\d{1,4}|LBN\s*\d{1,4}|B\s*\d{1,3}|VDB\s*\d{1,3}|C\s*\d{1,3})(?:$|[^A-Za-z0-9])/i
     );
     if (!m) return null;
-    const norm = m[1].replace(/[\s_\-]+/g, '').toUpperCase();
+    const norm = m[1].replace(/[\s_-]+/g, '').toUpperCase();
     const hit = catalogObjects.find((o) => {
         if (!o?.name) return false;
-        if (o.name.replace(/[\s_\-]+/g, '').toUpperCase() === norm) return true;
+        if (o.name.replace(/[\s_-]+/g, '').toUpperCase() === norm) return true;
         if (o.aliases) {
             return String(o.aliases)
                 .split(',')
-                .some((al) => al.replace(/[\s_\-]+/g, '').toUpperCase() === norm);
+                .some((al) => al.replace(/[\s_-]+/g, '').toUpperCase() === norm);
         }
         return false;
     });

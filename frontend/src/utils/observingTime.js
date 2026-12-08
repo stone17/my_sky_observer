@@ -893,8 +893,6 @@ export const computeCatalogNightPeakAltitude = ({ trigTable, evening, observerLo
     const peak = new Float32Array(n).fill(NaN);
     const { sinDec, cosDecCosRa, cosDecSinRa, valid } = trigTable;
     const clampedLat = Math.max(-89.999, Math.min(89.999, lat));
-    const sinLat = Math.sin(clampedLat * DEG2RAD);
-    const cosLat = Math.cos(clampedLat * DEG2RAD);
 
     const startMs = ephem?.startMs;
     const endMs = ephem?.endMs;
@@ -969,7 +967,6 @@ export const buildSessionSparklineBasis = (evening, observerLocation) => {
     const stepMs = (endMs - startMs) / (numPts - 1);
     const clampedLat = Math.max(-89.999, Math.min(89.999, lat));
     const sinLat = Math.sin(clampedLat * DEG2RAD);
-    const cosLat = Math.cos(clampedLat * DEG2RAD);
     const bx = new Float32Array(numPts);
     const by = new Float32Array(numPts);
     const bz = new Float32Array(numPts);

@@ -1279,10 +1279,10 @@ const updateImage = async (explicitRes = null) => {
     customImageAbort = abortCtrl;
     const prevStatus = targetObj.status;
 
-    props.object.status = 'downloading';
-    props.object.downloading_resolution = effectiveReqRes;
-    props.object.download_started_ms = Date.now();
-    delete props.object.error_message;
+    targetObj.status = 'downloading';
+    targetObj.downloading_resolution = effectiveReqRes;
+    targetObj.download_started_ms = Date.now();
+    delete targetObj.error_message;
     emit('update-fov', { fov: targetFov, skipDownload: true });
 
     try {

@@ -904,8 +904,8 @@ export const buildSolarSystemTargets = ({
         let altGraph;
         let sunGraphForTarget = sharedSunGraph;
         let moonGraphForTarget = sharedMoonGraph;
-        let peakAlt = 0.0;
-        let hoursAbove = 0.0;
+        let peakAlt;
+        let hoursAbove;
 
         if (b.id === 'sun') {
             const dStart = dayWin.startMs;
