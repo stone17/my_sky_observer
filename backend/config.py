@@ -12,6 +12,19 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Headless / network-exposed deployment (Docker sets this). Endpoints that launch
+# executables or browse the host filesystem are locked down in this mode.
+SERVER_MODE = env_flag("MSO_SERVER_MODE")
+
+
+class ServerModeRestrictionError(PermissionError):
+    """A setting that is only changeable in the desktop app was modified in server mode."""
+
+
 # Repository / install root (the folder holding backend/, frontend/, catalogs/).
 # Resolved from this file so behaviour does not depend on the process CWD.
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -543,7 +556,52 @@ def _save_settings_locked(settings: dict, user_file: str, favorites_file: str):
     _settings_cache["data"] = copy.deepcopy(settings)
 
 
+# Plate-solver fields owned by /api/user-images/solver-settings. The generic settings
+# endpoint must neither leak nor overwrite them.
+_SOLVER_SECRET_KEYS = ("astrometry_api_key",)
+
+
+def redact_settings_secrets(settings: dict) -> dict:
+    """Return a copy safe to send to the browser (no API keys)."""
+    out = copy.deepcopy(settings)
+    ps = out.get("plate_solver")
+    if isinstance(ps, dict):
+        ps["has_astrometry_api_key"] = bool(ps.get("astrometry_api_key"))
+        for key in _SOLVER_SECRET_KEYS:
+            ps.pop(key, None)
+    return out
+
+
+def enforce_server_mode_restrictions(current_settings: dict, data: dict) -> None:
+    """In server mode, refuse changes to settings that run executables or point the
+    server at arbitrary host folders."""
+    if not SERVER_MODE or not isinstance(data, dict):
+        return
+    if "user_images_folder" in data and str(data.get("user_images_folder") or "").strip() != str(
+        current_settings.get("user_images_folder") or ""
+    ).strip():
+        raise ServerModeRestrictionError(
+            "Changing the user images folder is disabled in server mode (MSO_SERVER_MODE)."
+        )
+    new_ps = data.get("plate_solver")
+    if isinstance(new_ps, dict) and "astap_path" in new_ps:
+        cur_ps = current_settings.get("plate_solver") or {}
+        if str(new_ps.get("astap_path") or "").strip() != str(cur_ps.get("astap_path") or "").strip():
+            raise ServerModeRestrictionError(
+                "Changing the ASTAP executable path is disabled in server mode (MSO_SERVER_MODE)."
+            )
+
+
 def merge_settings_update(current_settings: dict, data: dict) -> dict:
+    if isinstance(data.get("plate_solver"), dict):
+        # Never accept secrets (or the redaction marker) through the generic path.
+        data = dict(data)
+        data["plate_solver"] = {
+            k: v
+            for k, v in data["plate_solver"].items()
+            if k not in _SOLVER_SECRET_KEYS and k != "has_astrometry_api_key"
+        }
+    enforce_server_mode_restrictions(current_settings, data)
     if "catalogs" in data and isinstance(data["catalogs"], str):
         data["catalogs"] = [c.strip() for c in data["catalogs"].split(",") if c.strip()]
 

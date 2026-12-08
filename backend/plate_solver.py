@@ -1,9 +1,11 @@
 import asyncio
 import io
+import ipaddress
 import json
 import math
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,7 @@ import numpy as np
 from astropy.io import fits
 from PIL import Image
 
+from .config import SERVER_MODE, env_flag
 from .user_images_service import (
     FITS_EXTS,
     FilenameCatalogExtractor,
@@ -43,17 +46,76 @@ def normalize_plate_solver_settings(settings: dict) -> dict:
     return cfg
 
 
+def _private_solver_urls_allowed() -> bool:
+    """Loopback/LAN solver URLs (e.g. a local astrometry.net "ansvr") are fine for the
+    desktop app. A network-exposed server (MSO_SERVER_MODE) must opt in explicitly."""
+    return (not SERVER_MODE) or env_flag("MSO_ALLOW_PRIVATE_SOLVER_URL")
+
+
+def _resolve_host_ips(host: str) -> List[ipaddress._BaseAddress]:
+    try:
+        return [ipaddress.ip_address(host.strip("[]"))]
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, OSError):
+        return []  # unresolvable now; the request itself will fail later
+    ips = []
+    for info in infos:
+        try:
+            ips.append(ipaddress.ip_address(info[4][0].split("%", 1)[0]))
+        except ValueError:
+            continue
+    return ips
+
+
 def validate_astrometry_api_url(raw_url: str) -> str:
-    """Validate that the Astrometry.net endpoint URL uses http/https and a valid host."""
+    """Validate the Astrometry.net endpoint URL.
+
+    Rejects non-http(s) schemes, embedded credentials, and hosts that resolve to
+    link-local (cloud metadata), multicast, unspecified or reserved addresses. Loopback
+    and private LAN addresses are only accepted outside server mode (or with
+    MSO_ALLOW_PRIVATE_SOLVER_URL=1).
+    """
     cleaned = str(raw_url or "https://nova.astrometry.net").strip().rstrip("/")
     if not cleaned:
         return "https://nova.astrometry.net"
     parsed = urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Invalid Astrometry.net API URL: {raw_url!r}")
     if parsed.username or parsed.password:
         raise ValueError("Astrometry.net API URL must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Astrometry.net API URL must not contain a query or fragment")
+
+    for ip in _resolve_host_ips(parsed.hostname):
+        mapped = getattr(ip, "ipv4_mapped", None) or ip
+        if (
+            mapped.is_link_local
+            or mapped.is_multicast
+            or mapped.is_unspecified
+            or mapped.is_reserved
+        ):
+            raise ValueError(
+                f"Astrometry.net API URL host {parsed.hostname!r} resolves to a disallowed address ({ip})"
+            )
+        if (mapped.is_loopback or mapped.is_private) and not _private_solver_urls_allowed():
+            raise ValueError(
+                "Astrometry.net API URL points to a local/private address, which is disabled in "
+                "server mode (set MSO_ALLOW_PRIVATE_SOLVER_URL=1 to allow)."
+            )
     return cleaned
+
+
+def is_local_solver_url(base_url: str) -> bool:
+    host = (urlparse(base_url).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _prepare_image_for_solving(
@@ -498,14 +560,12 @@ class AstrometryNetSolver(PlateSolver):
         hints: Optional[dict],
     ) -> dict:
         ps_cfg = normalize_plate_solver_settings(dict(settings or {}))
-        base_url = validate_astrometry_api_url(
-            (hints or {}).get("astrometry_api_url") or ps_cfg["astrometry_api_url"]
-        )
-        api_key = str(
-            (hints or {}).get("astrometry_api_key") or ps_cfg["astrometry_api_key"] or ""
-        ).strip()
+        # The endpoint and API key come ONLY from saved settings. Per-request overrides
+        # in hints were removed: they let a caller send the stored key to any host.
+        base_url = validate_astrometry_api_url(ps_cfg["astrometry_api_url"])
+        api_key = str(ps_cfg["astrometry_api_key"] or "").strip()
 
-        is_local = "127.0.0.1" in base_url or "localhost" in base_url
+        is_local = is_local_solver_url(base_url)
         if not api_key:
             if is_local:
                 api_key = "ansvr"
@@ -518,7 +578,8 @@ class AstrometryNetSolver(PlateSolver):
         timeout_sec = float(ps_cfg["timeout_sec"])
         req_timeout = httpx.Timeout(connect=15.0, read=35.0, write=35.0, pool=15.0)
 
-        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=True) as client:
+        # No redirects: a validated host must not be able to bounce the API key elsewhere.
+        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=False) as client:
             # 1. Authenticate session
             login_resp = await client.post(
                 f"{base_url}/api/login",

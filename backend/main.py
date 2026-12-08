@@ -19,8 +19,11 @@ from .config import (
     FAVORITES_USER_FILE,
     SETTINGS_DEFAULT_FILE,
     SETTINGS_JSON_LEGACY,
+    SERVER_MODE,
     SETTINGS_USER_FILE,
     USER_DATA_DIR,
+    ServerModeRestrictionError,
+    enforce_server_mode_restrictions,
     get_resource_path,
     invalidate_settings_cache,
     load_ephemerides,
@@ -28,6 +31,7 @@ from .config import (
     load_presets,
     load_settings,
     merge_settings_update,
+    redact_settings_secrets,
     save_ephemerides,
     save_favorites,
     save_settings,
@@ -82,6 +86,12 @@ SETTINGS_FILE = SETTINGS_JSON_LEGACY
 
 app = FastAPI()
 
+
+@app.exception_handler(ServerModeRestrictionError)
+async def _server_mode_restriction_handler(request: Request, exc: ServerModeRestrictionError):
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+
 _default_cors_origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -129,19 +139,28 @@ def health():
 # --- Settings & Profiles Endpoints ---
 @app.get("/api/settings")
 def get_settings():
-    settings = load_settings()
+    settings = redact_settings_secrets(load_settings())
     if "profiles" in settings:
         for p in settings["profiles"].values():
             if "catalogs" in p:
                 del p["catalogs"]
+    settings["server_mode"] = SERVER_MODE
     return JSONResponse(content=settings)
 
 
 @app.post("/api/settings")
 async def set_settings(request: Request):
     data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Settings payload must be an object")
+    data.pop("server_mode", None)  # read-only flag echoed back by the frontend
     current_settings = load_settings()
     try:
+        new_ps = data.get("plate_solver")
+        if isinstance(new_ps, dict) and new_ps.get("astrometry_api_url"):
+            new_ps["astrometry_api_url"] = validate_astrometry_api_url(
+                str(new_ps["astrometry_api_url"])
+            )
         updated_settings = merge_settings_update(current_settings, data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -712,6 +731,7 @@ async def set_user_sky_images_folder(request: Request):
     data = await request.json()
     folder = str((data or {}).get("folder") or "").strip()
     settings = load_settings()
+    enforce_server_mode_restrictions(settings, {"user_images_folder": folder})
 
     if not folder:
         updated = merge_settings_update(settings, {"user_images_folder": ""})
@@ -747,6 +767,10 @@ async def pick_user_sky_images_folder(request: Request):
     except Exception:
         body = {}
 
+    if SERVER_MODE:
+        raise ServerModeRestrictionError(
+            "The native folder picker is disabled in server mode (MSO_SERVER_MODE)."
+        )
     settings = load_settings()
     current_folder = str(settings.get("user_images_folder") or "").strip()
     auto_apply = body.get("auto_apply", True) is not False
@@ -905,6 +929,9 @@ async def update_user_images_solver_settings(request: Request):
     ps_cfg = normalize_plate_solver_settings(settings)
 
     if "astap_path" in data and data["astap_path"] is not None:
+        enforce_server_mode_restrictions(
+            settings, {"plate_solver": {"astap_path": data["astap_path"]}}
+        )
         ps_cfg["astap_path"] = str(data["astap_path"]).strip()
     if "astrometry_api_url" in data and data["astrometry_api_url"] is not None:
         try:
@@ -921,7 +948,10 @@ async def update_user_images_solver_settings(request: Request):
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail="Invalid timeout_sec") from exc
 
-    updated = merge_settings_update(settings, {"plate_solver": ps_cfg})
+    # normalize_plate_solver_settings() already attached ps_cfg to settings. Saved
+    # directly (not via merge_settings_update, which strips secrets by design).
+    settings["plate_solver"] = ps_cfg
+    updated = settings
     save_settings(updated)
     status = plate_solver_registry.get_all_status(updated)
     return JSONResponse(
