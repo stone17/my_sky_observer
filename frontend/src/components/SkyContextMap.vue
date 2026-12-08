@@ -462,6 +462,39 @@ const openSkyOptionsPanel = () => {
     window.dispatchEvent(new CustomEvent('open-left-tab', { detail: 'sky' }));
 };
 
+// Phone-width layout: driven by the map container's own width (not the window),
+// so a narrow sky pane on desktop gets the same decluttered overlays.
+const COMPACT_LAYOUT_MAX_PX = 700;
+const isCompactLayout = computed(() => viewportW.value <= COMPACT_LAYOUT_MAX_PX);
+
+// In compact layout the layer/tool chips collapse into one overflow menu.
+const skyMenuOpen = ref(false);
+const toggleSkyMenu = () => {
+    skyMenuOpen.value = !skyMenuOpen.value;
+};
+const closeSkyMenu = () => {
+    skyMenuOpen.value = false;
+};
+const runSkyMenuAction = (action) => {
+    closeSkyMenu();
+    action();
+};
+watch(isCompactLayout, (compact) => {
+    if (!compact) closeSkyMenu();
+});
+
+// The bottom time console carries the Sky/Horizon frame toggle and target Pin,
+// so compact layout hides the duplicate top-bar copies while it is showing.
+const showTimeConsole = computed(
+    () =>
+        Boolean(observerLocation.value) &&
+        (showHorizon.value ||
+            isHorizonFixed.value ||
+            showSolarSystem.value ||
+            showMeridian.value ||
+            showEphemeris.value)
+);
+
 const EMPTY_NAME_SET = new Set();
 
 const filteredNameSet = computed(() => {
@@ -4815,6 +4848,7 @@ const flushPointerFrame = () => {
 };
 
 const onMouseDown = (e) => {
+    closeSkyMenu();
     if (e.button !== 0) return;
     isShiftHeld.value = Boolean(e.shiftKey);
     beginPanGesture(e.clientX, e.clientY, Boolean(e.shiftKey));
@@ -5019,6 +5053,7 @@ const onMouseLeave = () => {
 const getTouchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
 
 const onTouchStart = (e) => {
+    closeSkyMenu();
     refreshCanvasRect();
     if (e.touches.length === 2) {
         isPanning.value = false;
@@ -5383,7 +5418,8 @@ onUnmounted(() => {
             'is-hovering-fov': (isHoveringFov || alignHoverMode === 'align_move') && !isDraggingFov && !isDraggingAlign,
             'is-hovering-scale': alignHoverMode === 'align_scale' && !isDraggingAlign,
             'is-hovering-rotate': alignHoverMode === 'align_rotate' && !isDraggingAlign,
-            'has-hover-hit': Boolean(hoveredItem) && !isHoveringFov && !alignHoverMode
+            'has-hover-hit': Boolean(hoveredItem) && !isHoveringFov && !alignHoverMode,
+            'is-compact': isCompactLayout
         }"
         @mousedown="onMouseDown"
         @mousemove="onMouseMove"
@@ -5494,11 +5530,11 @@ onUnmounted(() => {
                 title="Centre Sky Map on active target"
             >
                 <span class="pill-icon">⌖</span>
-                <span>Centre on target</span>
+                <span class="pill-label">Centre on target</span>
             </button>
 
             <button
-                v-if="object"
+                v-if="object && !(isCompactLayout && showTimeConsole)"
                 type="button"
                 class="sky-pill-btn pin-target-btn"
                 :class="{ active: skyTargetPinned }"
@@ -5533,7 +5569,7 @@ onUnmounted(() => {
                         stroke-linecap="round"
                     />
                 </svg>
-                <span>{{ skyTargetPinned ? 'Pinned to target' : 'Pin to target' }}</span>
+                <span class="pill-label">{{ skyTargetPinned ? 'Pinned to target' : 'Pin to target' }}</span>
             </button>
 
             <button
@@ -5543,7 +5579,8 @@ onUnmounted(() => {
                 @click="toggleFovPin"
                 title="Pinned sensor FOV is off-screen · Click to pan the sky view back onto the FOV and lock it to the center"
             >
-                <span>⌖ Unpin FOV (center)</span>
+                <span class="pill-icon">⌖</span>
+                <span class="pill-label">{{ isCompactLayout ? 'Unpin FOV' : 'Unpin FOV (center)' }}</span>
             </button>
 
             <button
@@ -5553,7 +5590,8 @@ onUnmounted(() => {
                 @click="resetSensorFovToTarget"
                 title="Sensor FOV is currently off-screen · Click to snap it back onto the active target"
             >
-                <span>↺ Reset FOV</span>
+                <span class="pill-icon">↺</span>
+                <span class="pill-label">Reset FOV</span>
             </button>
         </div>
 
@@ -5615,58 +5653,77 @@ onUnmounted(() => {
         <!-- Top-Right Quick Actions & Zoom (Layer toggles live in Left Panel -> Sky View) -->
         <div class="sky-top-right-bar" @mousedown.stop @touchstart.stop>
             <button
-                v-if="observerLocation"
+                v-if="isCompactLayout"
                 type="button"
-                class="sky-layer-chip frame-lock-chip"
-                :class="{ active: isHorizonFixed }"
-                @click="toggleSkyFrameMode"
-                :title="
-                    isHorizonFixed
-                        ? 'Horizon Fixed (Alt-Az): sky moves with time & drags along the level horizon · Click for Sky Fixed (EQ)'
-                        : 'Sky Fixed (Equatorial): horizon moves with time · Click to lock Horizon Fixed (Alt-Az)'
-                "
+                class="sky-layer-chip sky-menu-toggle"
+                :class="{ active: skyMenuOpen }"
+                :aria-expanded="skyMenuOpen"
+                aria-controls="sky-chip-menu"
+                @click="toggleSkyMenu"
+                title="Sky layers & tools"
             >
-                <span>{{ isHorizonFixed ? '🧭 Horizon Fixed' : '✦ Sky Fixed' }}</span>
+                <span>☰ Layers</span>
             </button>
-            <button
-                type="button"
-                class="sky-layer-chip filter-targets-chip"
-                :class="{ active: applyTargetFilters }"
-                @click="toggleApplyTargetFilters"
-                :title="
-                    applyTargetFilters
-                        ? `Showing only the ${filteredTargetCount} targets in your current filtered list · Click to show all catalog DSOs`
-                        : `Restrict Sky Map markers to the ${filteredTargetCount} targets in your current filtered list`
-                "
+            <div
+                v-show="!isCompactLayout || skyMenuOpen"
+                id="sky-chip-menu"
+                class="sky-chip-group"
+                :class="{ 'is-menu': isCompactLayout }"
             >
-                <span>⧩ Apply Filters ({{ filteredTargetCount }})</span>
-            </button>
-            <button
-                type="button"
-                class="sky-layer-chip ephemeris-chip"
-                :class="{ active: showEphemeris && savedEphemerides.length > 0 }"
-                @click="openEphemerisModal()"
-                title="Download & manage custom comet/asteroid ephemeris trajectories (JPL Horizons)"
-            >
-                <span>☄ Ephemeris<template v-if="savedEphemerides.length > 0"> ({{ savedEphemerides.length }})</template></span>
-            </button>
-            <button
-                type="button"
-                class="sky-layer-chip user-photos-chip"
-                :class="{ active: showUserImages && mappedUserSkyImages.length > 0 }"
-                @click="openUserImagesModal()"
-                title="Select a folder & manage your own astrophotography images mapped onto the Sky View"
-            >
-                <span>📷 My Photos<template v-if="mappedUserSkyImages.length > 0"> ({{ mappedUserSkyImages.length }})</template></span>
-            </button>
-            <button
-                type="button"
-                class="sky-layer-chip options-panel-chip"
-                @click="openSkyOptionsPanel"
-                title="Open Sky View Options & Layers in left panel"
-            >
-                <span>⚙ Sky Options</span>
-            </button>
+                <button
+                    v-if="observerLocation && !(isCompactLayout && showTimeConsole)"
+                    type="button"
+                    class="sky-layer-chip frame-lock-chip"
+                    :class="{ active: isHorizonFixed }"
+                    @click="runSkyMenuAction(toggleSkyFrameMode)"
+                    :title="
+                        isHorizonFixed
+                            ? 'Horizon Fixed (Alt-Az): sky moves with time & drags along the level horizon · Click for Sky Fixed (EQ)'
+                            : 'Sky Fixed (Equatorial): horizon moves with time · Click to lock Horizon Fixed (Alt-Az)'
+                    "
+                >
+                    <span>{{ isHorizonFixed ? '🧭 Horizon Fixed' : '✦ Sky Fixed' }}</span>
+                </button>
+                <button
+                    type="button"
+                    class="sky-layer-chip filter-targets-chip"
+                    :class="{ active: applyTargetFilters }"
+                    @click="runSkyMenuAction(toggleApplyTargetFilters)"
+                    :title="
+                        applyTargetFilters
+                            ? `Showing only the ${filteredTargetCount} targets in your current filtered list · Click to show all catalog DSOs`
+                            : `Restrict Sky Map markers to the ${filteredTargetCount} targets in your current filtered list`
+                    "
+                >
+                    <span>⧩ Apply Filters ({{ filteredTargetCount }})</span>
+                </button>
+                <button
+                    type="button"
+                    class="sky-layer-chip ephemeris-chip"
+                    :class="{ active: showEphemeris && savedEphemerides.length > 0 }"
+                    @click="runSkyMenuAction(() => openEphemerisModal())"
+                    title="Download & manage custom comet/asteroid ephemeris trajectories (JPL Horizons)"
+                >
+                    <span>☄ Ephemeris<template v-if="savedEphemerides.length > 0"> ({{ savedEphemerides.length }})</template></span>
+                </button>
+                <button
+                    type="button"
+                    class="sky-layer-chip user-photos-chip"
+                    :class="{ active: showUserImages && mappedUserSkyImages.length > 0 }"
+                    @click="runSkyMenuAction(() => openUserImagesModal())"
+                    title="Select a folder & manage your own astrophotography images mapped onto the Sky View"
+                >
+                    <span>📷 My Photos<template v-if="mappedUserSkyImages.length > 0"> ({{ mappedUserSkyImages.length }})</template></span>
+                </button>
+                <button
+                    type="button"
+                    class="sky-layer-chip options-panel-chip"
+                    @click="runSkyMenuAction(openSkyOptionsPanel)"
+                    title="Open Sky View Options & Layers in left panel"
+                >
+                    <span>⚙ Sky Options</span>
+                </button>
+            </div>
 
             <div class="sky-zoom-stepper">
                 <button
@@ -5695,8 +5752,8 @@ onUnmounted(() => {
 
         <!-- Bottom-Left Live Coordinate / Alt-Az / Constellation / FOV Readout -->
         <div class="sky-bottom-left-bar">
-            <span class="coord-seg">RA {{ readoutRaText }}</span>
-            <span class="coord-seg">Dec {{ readoutDecText }}</span>
+            <span class="coord-seg radec-seg">RA {{ readoutRaText }}</span>
+            <span class="coord-seg radec-seg">Dec {{ readoutDecText }}</span>
             <span
                 v-if="readoutAltText"
                 class="coord-seg alt-seg"
@@ -5715,9 +5772,10 @@ onUnmounted(() => {
 
         <!-- Bottom-Right Observation Time & Date Bar -->
         <ObservingDateConsole
-            v-if="(showHorizon || isHorizonFixed || showSolarSystem || showMeridian || showEphemeris) && observerLocation"
+            v-if="showTimeConsole"
             variant="sky"
             class="sky-time-bar"
+            :collapsible="isCompactLayout"
             :is-live-time="isLiveTime"
             :live-now-ms="liveNowMs"
             :effective-time-ms="effectiveTimeMs"
@@ -6421,6 +6479,100 @@ onUnmounted(() => {
     border-color: rgba(245, 158, 11, 0.68);
     color: #fde68a;
     font-weight: 600;
+}
+
+/* Desktop: chip group is layout-transparent so chips flow in the top-right bar as before */
+.sky-chip-group {
+    display: contents;
+}
+
+/* ---- Compact (phone-width) layout, keyed off the map container width ---- */
+.sky-context-root.is-compact .sky-top-left-bar {
+    top: 8px;
+    left: 8px;
+    gap: 6px;
+    max-width: calc(100% - 170px);
+}
+
+.sky-context-root.is-compact .sky-top-left-bar .sky-pill-btn:not(.primary-back) .pill-label {
+    display: none;
+}
+
+.sky-context-root.is-compact .sky-top-left-bar .sky-pill-btn.unpin-fov-btn .pill-label,
+.sky-context-root.is-compact .sky-top-left-bar .sky-pill-btn.reset-fov-btn .pill-label {
+    display: inline;
+}
+
+.sky-context-root.is-compact .sky-top-right-bar {
+    top: 8px;
+    right: 8px;
+    left: auto;
+    max-width: none;
+    flex-wrap: nowrap;
+}
+
+.sky-layer-chip.sky-menu-toggle {
+    padding: 6px 11px;
+    color: #e2e8f0;
+    font-weight: 600;
+}
+
+.sky-layer-chip.sky-menu-toggle.active {
+    background: rgba(14, 48, 66, 0.95);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #e0f2fe;
+}
+
+.sky-chip-group.is-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    min-width: 200px;
+    padding: 6px;
+    border-radius: 9px;
+    background: rgba(9, 14, 23, 0.97);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.6);
+}
+
+.sky-chip-group.is-menu .sky-layer-chip {
+    text-align: left;
+    padding: 9px 12px;
+    font-size: 0.82rem;
+}
+
+.sky-context-root.is-compact .sky-step-btn {
+    width: 32px;
+    height: 29px;
+}
+
+.sky-context-root.is-compact .sky-bottom-left-bar {
+    bottom: 8px;
+    left: 8px;
+    right: auto;
+    max-width: calc(100% - 16px);
+    gap: 10px;
+    padding: 3px 8px;
+    font-size: 0.68rem;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    overflow: hidden;
+}
+
+.sky-context-root.is-compact .radec-seg {
+    display: none;
+}
+
+.sky-context-root.is-compact .sky-time-bar {
+    left: 8px;
+    right: 8px;
+    bottom: 34px;
+    min-width: 0;
+    max-width: none;
 }
 
 @media (max-width: 1180px) {

@@ -42,24 +42,39 @@ const props = defineProps({
     variant: {
         type: String,
         default: 'sky' // 'sky' | 'framing'
+    },
+    // Framing is always collapsible; the Sky View opts in (phone-width layout).
+    collapsible: {
+        type: Boolean,
+        default: false
     }
 });
 
 const emit = defineEmits(['update-time']);
 
-const FRAMING_COLLAPSE_KEY = 'sky_observer_framing_date_console_collapsed_v1';
+// Separate remembered state per variant. The Sky View is only collapsible on
+// phone-width layouts, where it starts minimized to keep the star chart visible.
+const COLLAPSE_KEYS = {
+    framing: 'sky_observer_framing_date_console_collapsed_v1',
+    sky: 'sky_observer_sky_date_console_collapsed_v1'
+};
+const collapseKey = COLLAPSE_KEYS[props.variant] || COLLAPSE_KEYS.framing;
 const readSavedCollapsed = () => {
+    const fallback = props.variant === 'sky';
     try {
-        return window.localStorage?.getItem(FRAMING_COLLAPSE_KEY) === '1';
+        const saved = window.localStorage?.getItem(collapseKey);
+        return saved == null ? fallback : saved === '1';
     } catch {
-        return false;
+        return fallback;
     }
 };
+const canCollapse = computed(() => props.variant === 'framing' || props.collapsible);
 const isCollapsed = ref(readSavedCollapsed());
+const showCollapsed = computed(() => canCollapse.value && isCollapsed.value);
 const toggleCollapsed = () => {
     isCollapsed.value = !isCollapsed.value;
     try {
-        window.localStorage?.setItem(FRAMING_COLLAPSE_KEY, isCollapsed.value ? '1' : '0');
+        window.localStorage?.setItem(collapseKey, isCollapsed.value ? '1' : '0');
     } catch {
         // Ignore storage errors
     }
@@ -188,7 +203,7 @@ const resetToLiveNow = () => {
         class="obs-date-console"
         :class="[
             `is-${variant}`,
-            { 'is-collapsed': variant === 'framing' && isCollapsed }
+            { 'is-collapsed': showCollapsed }
         ]"
         @mousedown.stop
         @touchstart.stop
@@ -199,8 +214,8 @@ const resetToLiveNow = () => {
             <slot name="header" />
         </div>
 
-        <!-- Collapsed Single-Line Pill (Framing mode only when minimized) -->
-        <div v-if="variant === 'framing' && isCollapsed" class="framing-collapsed-row">
+        <!-- Collapsed Single-Line Pill (Framing, or phone-width Sky View, when minimized) -->
+        <div v-if="showCollapsed" class="framing-collapsed-row">
             <button
                 type="button"
                 class="time-mini-btn"
@@ -393,7 +408,7 @@ const resetToLiveNow = () => {
                             Now
                         </button>
                         <button
-                            v-if="variant === 'framing'"
+                            v-if="canCollapse"
                             type="button"
                             class="collapse-chevron-btn"
                             @click="toggleCollapsed"
@@ -458,6 +473,22 @@ const resetToLiveNow = () => {
 
 .obs-date-console.is-framing.is-collapsed {
     padding: 4px 8px;
+}
+
+.obs-date-console.is-sky.is-collapsed {
+    gap: 4px;
+    padding: 5px 8px;
+}
+
+.obs-date-console.is-sky .framing-collapsed-row {
+    display: flex;
+    justify-content: space-between;
+    min-width: 0;
+}
+
+.obs-date-console.is-sky .framing-collapsed-row .date-picker-wrap {
+    flex: 1;
+    min-width: 0;
 }
 
 .console-header-slot {
