@@ -562,16 +562,6 @@ const handleRestorePhoto = (item) => {
 
 <template>
     <div ref="pageRootRef" class="uimg-page">
-        <!-- Master switch for the whole photo layer -->
-        <label class="show-photos-bar" :class="{ on: showUserImages }">
-            <input type="checkbox" class="show-photos-input" v-model="showUserImages" />
-            <span class="show-photos-switch" aria-hidden="true"></span>
-            <span class="show-photos-text">
-                <strong>Show my photos on Sky View</strong>
-                <span class="mini-lbl">{{ mappedUserSkyImages.length }} placed on the sky</span>
-            </span>
-        </label>
-
         <p class="uimg-intro">
             Map a folder of your astrophotography onto the Sky View. Photos with WCS / AVM / FITS / ASTAP data place
             themselves; plate-solve or ✥ align the rest.
@@ -586,6 +576,68 @@ const handleRestorePhoto = (item) => {
             class="hidden-file-input"
             @change="handleBrowserFilesSelected"
         />
+
+        <!-- Sky View Display -->
+        <CollapsibleSection v-model:open="openSections.display" title="🌌 Display">
+            <template #badge>
+                <span class="section-badge">
+                    <template v-if="showUserImages">
+                        On · {{ userImagesBlendMode === 'screen' ? 'Screen' : 'Normal' }} · {{ Math.round(userImagesOpacity * 100) }}%
+                    </template>
+                    <template v-else>Hidden</template>
+                </span>
+            </template>
+            <div class="layer-bar">
+                <label class="inline-check">
+                    <input type="checkbox" v-model="showUserImages" />
+                    <span>Show on Sky View</span>
+                </label>
+                <label class="inline-check" :class="{ disabled: !showUserImages }">
+                    <input type="checkbox" v-model="showUserImageBorders" :disabled="!showUserImages" />
+                    <span>Frame borders &amp; labels</span>
+                </label>
+            </div>
+            <div class="layer-bar" :class="{ disabled: !showUserImages }">
+                <div class="blend-group">
+                    <span class="mini-lbl">Blend:</span>
+                    <button
+                        type="button"
+                        class="mini-seg"
+                        :class="{ active: userImagesBlendMode === 'normal' }"
+                        :aria-pressed="userImagesBlendMode === 'normal'"
+                        :disabled="!showUserImages"
+                        title="Opaque/alpha overlay directly on top of the sky survey"
+                        @click="userImagesBlendMode = 'normal'"
+                    >
+                        Normal
+                    </button>
+                    <button
+                        type="button"
+                        class="mini-seg"
+                        :class="{ active: userImagesBlendMode === 'screen' }"
+                        :aria-pressed="userImagesBlendMode === 'screen'"
+                        :disabled="!showUserImages"
+                        title="Screen-blend photos smoothly into the dark night sky"
+                        @click="userImagesBlendMode = 'screen'"
+                    >
+                        Screen
+                    </button>
+                </div>
+                <div class="opacity-group">
+                    <span class="mini-lbl">Opacity {{ Math.round(userImagesOpacity * 100) }}%</span>
+                    <input
+                        type="range"
+                        min="0.1"
+                        max="1"
+                        step="0.05"
+                        v-model.number="userImagesOpacity"
+                        :disabled="!showUserImages"
+                        class="opacity-slider"
+                        aria-label="Photo opacity"
+                    />
+                </div>
+            </div>
+        </CollapsibleSection>
 
         <!-- Folder Selection -->
         <CollapsibleSection v-model:open="openSections.folder" title="📁 Photo Folder">
@@ -788,59 +840,6 @@ const handleRestorePhoto = (item) => {
                             ✓ Save
                         </button>
                     </div>
-                </div>
-            </div>
-        </CollapsibleSection>
-
-        <!-- Sky View Display -->
-        <CollapsibleSection v-model:open="openSections.display" title="🌌 Display">
-            <template #badge>
-                <span class="section-badge">
-                    {{ userImagesBlendMode === 'screen' ? 'Screen' : 'Normal' }} · {{ Math.round(userImagesOpacity * 100) }}%
-                </span>
-            </template>
-            <label class="inline-check" :class="{ disabled: !showUserImages }">
-                <input type="checkbox" v-model="showUserImageBorders" :disabled="!showUserImages" />
-                <span>Frame borders &amp; labels</span>
-            </label>
-            <div class="layer-bar" :class="{ disabled: !showUserImages }">
-                <div class="blend-group">
-                    <span class="mini-lbl">Blend:</span>
-                    <button
-                        type="button"
-                        class="mini-seg"
-                        :class="{ active: userImagesBlendMode === 'normal' }"
-                        :aria-pressed="userImagesBlendMode === 'normal'"
-                        :disabled="!showUserImages"
-                        title="Opaque/alpha overlay directly on top of the sky survey"
-                        @click="userImagesBlendMode = 'normal'"
-                    >
-                        Normal
-                    </button>
-                    <button
-                        type="button"
-                        class="mini-seg"
-                        :class="{ active: userImagesBlendMode === 'screen' }"
-                        :aria-pressed="userImagesBlendMode === 'screen'"
-                        :disabled="!showUserImages"
-                        title="Screen-blend photos smoothly into the dark night sky"
-                        @click="userImagesBlendMode = 'screen'"
-                    >
-                        Screen
-                    </button>
-                </div>
-                <div class="opacity-group">
-                    <span class="mini-lbl">Opacity {{ Math.round(userImagesOpacity * 100) }}%</span>
-                    <input
-                        type="range"
-                        min="0.1"
-                        max="1"
-                        step="0.05"
-                        v-model.number="userImagesOpacity"
-                        :disabled="!showUserImages"
-                        class="opacity-slider"
-                        aria-label="Photo opacity"
-                    />
                 </div>
             </div>
         </CollapsibleSection>
@@ -1141,88 +1140,6 @@ const handleRestorePhoto = (item) => {
     font-size: 0.74rem;
     color: #94a3b8;
     line-height: 1.4;
-}
-
-.show-photos-bar {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 0;
-    padding: 10px 12px;
-    border-radius: 6px;
-    border: 1px solid #374151;
-    background: #1f2937;
-    cursor: pointer;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
-}
-
-.show-photos-bar:hover {
-    border-color: #4b5563;
-}
-
-.show-photos-bar.on {
-    border-color: rgba(45, 212, 191, 0.5);
-    background: rgba(13, 148, 136, 0.16);
-}
-
-/* Visually hidden but still focusable/announced; the switch below draws it */
-.show-photos-input {
-    position: absolute;
-    opacity: 0;
-    width: 1px;
-    height: 1px;
-    margin: 0;
-}
-
-.show-photos-switch {
-    position: relative;
-    flex-shrink: 0;
-    width: 34px;
-    height: 18px;
-    border-radius: 999px;
-    background: #4b5563;
-    transition: background-color 0.15s ease;
-}
-
-.show-photos-switch::after {
-    content: '';
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: #e5e7eb;
-    transition: transform 0.15s ease;
-}
-
-.show-photos-input:checked + .show-photos-switch {
-    background: #14b8a6;
-}
-
-.show-photos-input:checked + .show-photos-switch::after {
-    transform: translateX(16px);
-}
-
-.show-photos-input:focus-visible + .show-photos-switch {
-    outline: 2px solid #2dd4bf;
-    outline-offset: 2px;
-}
-
-.show-photos-text {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    font-size: 0.8rem;
-    color: #f3f4f6;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .show-photos-switch,
-    .show-photos-switch::after {
-        transition: none;
-    }
 }
 
 .section-badge {
