@@ -141,6 +141,9 @@ watch(() => props.activeTab, (newVal) => {
 
 const leftBrowserFolderInputRef = ref(null);
 
+// Photos removed in the manager stay on disk but are hidden everywhere in the UI.
+const listedSkyPhotos = computed(() => userSkyImages.value.filter((p) => !p.removed));
+
 const activeFolderBasename = computed(() => {
     const raw = String(userImagesFolder.value || '').trim();
     if (!raw) return '';
@@ -1659,9 +1662,9 @@ const activeFiltersCount = computed(() => {
                             </button>
                         </div>
 
-                        <div v-if="userSkyImages.length > 0" class="sky-ephem-mini-list">
+                        <div v-if="listedSkyPhotos.length > 0" class="sky-ephem-mini-list">
                             <div
-                                v-for="photo in userSkyImages.slice(0, 8)"
+                                v-for="photo in listedSkyPhotos.slice(0, 8)"
                                 :key="photo.id"
                                 class="sky-ephem-mini-item"
                                 :class="{ muted: !photo.visible || !photo.mapped || !showUserImages }"
@@ -1718,8 +1721,8 @@ const activeFiltersCount = computed(() => {
                                 title="Open photo alignment manager & folder options"
                             >
                                 ⚙ Manage
-                                <span v-if="userSkyImages.length > 0" class="sky-ephem-count-badge">
-                                    {{ userSkyImages.length }}
+                                <span v-if="listedSkyPhotos.length > 0" class="sky-ephem-count-badge">
+                                    {{ listedSkyPhotos.length }}
                                 </span>
                             </button>
                         </div>

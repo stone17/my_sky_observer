@@ -23,6 +23,7 @@ from .config import (
     ServerModeRestrictionError,
     enforce_server_mode_restrictions,
     default_section,
+    get_user_images_folder,
     get_resource_path,
     invalidate_settings_cache,
     load_ephemerides,
@@ -57,6 +58,7 @@ from .user_images_service import (
     open_native_folder_dialog,
     user_image_manager,
 )
+from .skyshot_index_download import skyshot_index_downloader
 from .plate_solver import (
     normalize_plate_solver_settings,
     plate_solver_registry,
@@ -709,7 +711,7 @@ async def get_cached_image(setup_hash: str, image_filename: str):
 @app.get("/api/user-images")
 async def get_user_sky_images(rescan: bool = False):
     settings = load_settings()
-    folder = str(settings.get("user_images_folder") or "").strip()
+    folder = get_user_images_folder(settings)
     if not folder:
         return JSONResponse(content={"folder": "", "images": [], "errors": []})
     try:
@@ -737,8 +739,17 @@ async def set_user_sky_images_folder(request: Request):
     if not folder:
         updated = merge_settings_update(settings, {"user_images_folder": ""})
         save_settings(updated)
-        await asyncio.to_thread(user_image_manager.scan_folder, "", updated, True)
-        return JSONResponse(content={"folder": "", "images": [], "errors": []})
+        fallback = get_user_images_folder(updated)
+        try:
+            return JSONResponse(
+                content=await asyncio.to_thread(
+                    user_image_manager.scan_folder, fallback, updated, True
+                )
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                content={"folder": fallback, "images": [], "errors": [str(exc)]}
+            )
 
     try:
         scan_result = await asyncio.to_thread(
@@ -773,7 +784,7 @@ async def pick_user_sky_images_folder(request: Request):
             "The native folder picker is disabled in server mode (MSO_SERVER_MODE)."
         )
     settings = load_settings()
-    current_folder = str(settings.get("user_images_folder") or "").strip()
+    current_folder = get_user_images_folder(settings)
     auto_apply = body.get("auto_apply", True) is not False
 
     dialog_res = await asyncio.to_thread(open_native_folder_dialog, current_folder)
@@ -826,7 +837,7 @@ async def save_user_sky_image_override(request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     settings = load_settings()
-    folder = str(settings.get("user_images_folder") or "").strip()
+    folder = get_user_images_folder(settings)
     scan_res = {"folder": folder, "images": [], "errors": []}
     if folder:
         try:
@@ -869,7 +880,7 @@ async def convert_uploaded_user_sky_image(file: UploadFile = File(...)):
 @app.get("/api/user-images/file/{image_id}")
 async def serve_user_sky_image_file(image_id: str):
     settings = load_settings()
-    folder = str(settings.get("user_images_folder") or "").strip()
+    folder = get_user_images_folder(settings)
     if not folder:
         raise HTTPException(status_code=404, detail="No user image folder configured")
 
@@ -971,6 +982,53 @@ async def update_user_images_solver_settings(request: Request):
     )
 
 
+def _skyshot_index_download_status(settings: dict) -> dict:
+    skyshot = plate_solver_registry.skyshot
+    return skyshot_index_downloader.get_status(
+        settings,
+        index_found=skyshot.resolve_index(settings) is not None,
+        skyshot_exe=skyshot.resolve_executable(settings),
+    )
+
+
+@app.get("/api/user-images/skyshot-index")
+def get_skyshot_index_download_status():
+    settings = load_settings()
+    normalize_plate_solver_settings(settings)
+    return JSONResponse(content=_skyshot_index_download_status(settings))
+
+
+@app.post("/api/user-images/skyshot-index/download")
+def start_skyshot_index_download():
+    # Fixed command and destination (configured index folder / MSO_SKYSHOT_INDEX /
+    # user data dir); nothing in the request picks a path, so this is allowed in
+    # server mode too.
+    settings = load_settings()
+    normalize_plate_solver_settings(settings)
+    skyshot = plate_solver_registry.skyshot
+    try:
+        skyshot_index_downloader.start(
+            settings,
+            index_found=skyshot.resolve_index(settings) is not None,
+            skyshot_exe=skyshot.resolve_executable(settings),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not start the Skyshot index download: {exc}"
+        ) from exc
+    return JSONResponse(content=_skyshot_index_download_status(settings))
+
+
+@app.post("/api/user-images/skyshot-index/cancel")
+def cancel_skyshot_index_download():
+    skyshot_index_downloader.cancel()
+    settings = load_settings()
+    normalize_plate_solver_settings(settings)
+    return JSONResponse(content=_skyshot_index_download_status(settings))
+
+
 @app.post("/api/user-images/solve")
 async def solve_local_user_sky_image(request: Request):
     data = await request.json()
@@ -982,7 +1040,7 @@ async def solve_local_user_sky_image(request: Request):
     hints = data.get("hints") if isinstance(data.get("hints"), dict) else {}
 
     settings = load_settings()
-    folder = str(settings.get("user_images_folder") or "").strip()
+    folder = get_user_images_folder(settings)
     if not folder:
         raise HTTPException(status_code=400, detail="No user image folder configured")
 

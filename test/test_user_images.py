@@ -902,3 +902,142 @@ def test_skyshot_index_resolution_layouts_and_env(tmp_path, monkeypatch):
     assert resolve({}) is None
     monkeypatch.delenv("MSO_SKYSHOT_INDEX")
     assert resolve({}) is None
+
+
+def test_removed_override_hides_image_but_keeps_file(tmp_path):
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    Image.new("RGB", (64, 48), (10, 20, 30)).save(folder / "m42.png")
+    mgr = UserImageManager(
+        cache_dir=str(tmp_path / "cache"),
+        overrides_file=str(tmp_path / "overrides.json"),
+    )
+    item = mgr.scan_folder(str(folder), {}, True)["images"][0]
+    assert not item.get("removed")
+
+    mgr.save_override(item["override_key"], {"removed": True})
+    again = mgr.scan_folder(str(folder), {}, False)["images"][0]
+    assert again["removed"] is True
+    assert (folder / "m42.png").is_file()
+
+    mgr.save_override(item["override_key"], {"removed": False})
+    assert not mgr.scan_folder(str(folder), {}, False)["images"][0].get("removed")
+
+
+def _fake_skyshot_checkout(root):
+    """Minimal skyshot-solver layout: binary, tools/fetch_data.py and a release catalogue.
+
+    The stand-in downloader writes the archive into --cache and installs an index into
+    --dest the way the real one does, so the whole flow runs without the network."""
+    import json
+
+    (root / "target" / "release").mkdir(parents=True)
+    exe = root / "target" / "release" / "skyshot"
+    exe.write_bytes(b"#!")
+    (root / "tools").mkdir()
+    (root / "tools" / "fetch_data.py").write_text(
+        "import argparse, os, sys\n"
+        "p = argparse.ArgumentParser()\n"
+        "for a in ('--release', '--preset', '--cache', '--dest'): p.add_argument(a)\n"
+        "a = p.parse_args()\n"
+        "if os.environ.get('FAKE_FETCH_FAIL'):\n"
+        "    sys.exit('fetch_data: download SHA256 mismatch')\n"
+        "with open(os.path.join(a.cache, 'idx.tar.gz'), 'wb') as f: f.write(b'x' * 10)\n"
+        "os.makedirs(os.path.join(a.dest, 'index'))\n"
+        "open(os.path.join(a.dest, 'index', 'manifest.json'), 'w').write('{}')\n"
+        "print('Installed idx')\n"
+    )
+    rel = root / "provenance" / "data-releases" / "2026.10.17.2"
+    rel.mkdir(parents=True)
+    (rel / "release.json").write_text(json.dumps({
+        "artifacts": [{"bundle_id": "idx", "archive": "idx.tar.gz", "bytes": 10}],
+        "presets": {"full": {"index": "idx"}},
+    }))
+    return exe
+
+
+def _wait_for_download(downloader, settings, exe, timeout=20):
+    import time as _time
+
+    deadline = _time.time() + timeout
+    while _time.time() < deadline:
+        st = downloader.get_status(settings, index_found=False, skyshot_exe=str(exe))
+        if st["state"] != "running":
+            return st
+        _time.sleep(0.05)
+    raise AssertionError("download did not finish")
+
+
+def test_skyshot_index_download_installs_into_configured_folder(tmp_path, monkeypatch):
+    from backend.plate_solver import SkyshotCliSolver
+    from backend.skyshot_index_download import SkyshotIndexDownloader
+
+    monkeypatch.delenv("MSO_SKYSHOT_INDEX", raising=False)
+    exe = _fake_skyshot_checkout(tmp_path / "skyshot-solver")
+    index_root = tmp_path / "index-root"
+    settings = {"plate_solver": {"skyshot_path": str(exe), "skyshot_index_path": str(index_root)}}
+
+    dl = SkyshotIndexDownloader()
+    st = dl.get_status(settings, index_found=False, skyshot_exe=str(exe))
+    assert st["can_download"] is True and st["download_size_bytes"] == 10
+
+    # A failed earlier install leaves .incomplete; it must be ignored and replaced.
+    stale = index_root / "skyshot-full-2026.10.17.2"
+    (stale / "index").mkdir(parents=True)
+    (stale / "index" / "manifest.json").write_text("{}")
+    (stale / ".incomplete").write_text("")
+    assert SkyshotCliSolver.resolve_index(settings) is None
+
+    dl.start(settings, index_found=False, skyshot_exe=str(exe))
+    st = _wait_for_download(dl, settings, exe)
+    assert st["state"] == "done", st
+    assert SkyshotCliSolver.resolve_index(settings) == str(stale / "index")
+    assert not (index_root / ".download-cache").exists()  # archive cleaned up
+
+    with pytest.raises(ValueError, match="already installed"):
+        dl.start(settings, index_found=True, skyshot_exe=str(exe))
+
+
+def test_skyshot_index_download_reports_failures_and_missing_tools(tmp_path, monkeypatch):
+    from backend.skyshot_index_download import SkyshotIndexDownloader
+
+    monkeypatch.delenv("MSO_SKYSHOT_INDEX", raising=False)
+    dl = SkyshotIndexDownloader()
+    lone_exe = tmp_path / "bin" / "skyshot"
+    lone_exe.parent.mkdir()
+    lone_exe.write_bytes(b"#!")
+    no_tools = {"plate_solver": {"skyshot_path": str(lone_exe)}}
+    st = dl.get_status(no_tools, index_found=False, skyshot_exe=str(lone_exe))
+    assert st["can_download"] is False and "fetch_data.py" in st["unavailable_reason"]
+    with pytest.raises(ValueError, match="fetch_data.py"):
+        dl.start(no_tools, index_found=False, skyshot_exe=str(lone_exe))
+
+    exe = _fake_skyshot_checkout(tmp_path / "skyshot-solver")
+    settings = {"plate_solver": {"skyshot_path": str(tmp_path / "skyshot-solver"),
+                                 "skyshot_index_path": str(tmp_path / "idx")}}
+    monkeypatch.setenv("FAKE_FETCH_FAIL", "1")
+    dl.start(settings, index_found=False, skyshot_exe=str(exe))
+    st = _wait_for_download(dl, settings, exe)
+    assert st["state"] == "error"
+    assert "SHA256 mismatch" in st["message"]
+
+
+def test_user_images_folder_falls_back_to_operator_env(tmp_path, monkeypatch):
+    from backend.config import get_user_images_folder
+
+    folder = tmp_path / "mounted"
+    folder.mkdir()
+    Image.new("RGB", (64, 48), (10, 20, 30)).save(folder / "m31.png")
+
+    monkeypatch.delenv("MSO_USER_IMAGES_DIR", raising=False)
+    assert get_user_images_folder({"user_images_folder": ""}) == ""
+    monkeypatch.setenv("MSO_USER_IMAGES_DIR", str(folder))
+    assert get_user_images_folder({}) == str(folder)
+    # An explicitly saved folder still wins over the env default
+    assert get_user_images_folder({"user_images_folder": "/elsewhere"}) == "/elsewhere"
+
+    monkeypatch.setattr(main_mod, "load_settings", lambda: {"user_images_folder": ""})
+    with TestClient(main_mod.app) as client:
+        body = client.get("/api/user-images").json()
+    assert body["folder"] == str(folder)
+    assert [img["filename"] for img in body["images"]] == ["m31.png"]

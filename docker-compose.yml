@@ -13,12 +13,19 @@ services:
       # created by older (root) images, so no manual chown is needed.
       - mysky_cache:/app/image_cache
       - mysky_data:/app/data
-      # Optional index for the Skyshot offline plate solver (~840 MB installed). Download once:
+      # Optional index for the Skyshot offline plate solver (~840 MB installed). Download it once
+      # with "Download Skyshot Index" under My Sky Photos > Solver Settings, or from the shell:
       #   docker compose run --rm myskyobserver python /opt/skyshot/tools/fetch_data.py \
       #     --preset full --dest /app/skyshot-index/skyshot-full-2026.10.17.2 --cache /tmp/skyshot-cache
       # The app picks up the newest bundle in this volume; no restart is needed.
       # Index data is for non-commercial use - see LICENSE-DATA.txt inside the bundle.
       - mysky_skyshot:/app/skyshot-index
+      # Your own sky photos (My Sky Photos). Point the left side at the host folder holding
+      # your images; the app scans it on startup. Read-only is fine: placements, solves and
+      # previews are stored in mysky_data / mysky_cache, never next to your files.
+      # (The "Browser Folder" button only loads photos into one browser tab, so they are
+      # gone after a reload; use this mount to keep them.)
+      # - /path/to/your/astrophotos:/app/user-images:ro
     restart: unless-stopped
     environment:
       - TZ=UTC # Adjust to your local timezone if needed, e.g., America/New_York

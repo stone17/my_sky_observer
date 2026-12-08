@@ -1106,6 +1106,9 @@ class UserImageManager:
             entry["flip_x"] = bool(patch["flip_x"])
         if "visible" in patch:
             entry["visible"] = bool(patch["visible"])
+        if "removed" in patch:
+            # Hides the image from the list and Sky View; the file on disk is untouched.
+            entry["removed"] = bool(patch["removed"])
         if "label" in patch and isinstance(patch["label"], str):
             entry["label"] = patch["label"].strip()[:120]
         if patch.get("reset_manual"):
@@ -1340,6 +1343,8 @@ class UserImageManager:
             if isinstance(ov, dict):
                 if "visible" in ov:
                     public_item["visible"] = bool(ov["visible"])
+                if ov.get("removed"):
+                    public_item["removed"] = True
                 if ov.get("label"):
                     public_item["label"] = ov["label"]
                 for fk in ("ra", "dec", "fov_w", "fov_h", "rotation_deg"):

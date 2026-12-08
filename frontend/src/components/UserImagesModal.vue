@@ -24,7 +24,11 @@ import {
     fetchPlateSolverStatus,
     savePlateSolverSettings,
     solveUserSkyImage,
-    startInteractivePhotoAlignment
+    startInteractivePhotoAlignment,
+    skyshotIndexStatus,
+    fetchSkyshotIndexStatus,
+    startSkyshotIndexDownload,
+    cancelSkyshotIndexDownload
 } from '../utils/userSkyImages.js';
 import { locateInSkyView } from '../utils/skyViewOptions.js';
 import { computeSensorFov } from '../utils/fov.js';
@@ -42,6 +46,7 @@ const browserDirInputRef = ref(null);
 const editingId = ref(null);
 const targetSearchQuery = ref('');
 const showSolverConfig = ref(false);
+const showRemovedImages = ref(false);
 const isBatchSolving = ref(false);
 let cancelBatchSolveFlag = false;
 
@@ -69,6 +74,7 @@ watch(
     async (open) => {
         if (open) {
             ensureUserImagesLoaded();
+            fetchSkyshotIndexStatus();
             folderInput.value =
                 userImagesSourceMode.value === 'local' ? userImagesFolder.value : '';
             const st = await fetchPlateSolverStatus();
@@ -94,9 +100,21 @@ watch(userImagesFolder, (next) => {
     }
 });
 
-const unmappedCount = computed(() =>
-    userSkyImages.value.filter((it) => !it.mapped || it.needs_review).length
+// "Removed" images stay on disk but are hidden from this list and the Sky View;
+// "disabled" (visible: false) images stay listed but are skipped by batch solving.
+const activeUserImages = computed(() => userSkyImages.value.filter((it) => !it.removed));
+const removedCount = computed(() => userSkyImages.value.length - activeUserImages.value.length);
+const listedUserImages = computed(() =>
+    showRemovedImages.value ? userSkyImages.value : activeUserImages.value
 );
+watch(removedCount, (n) => {
+    if (n === 0) showRemovedImages.value = false;
+});
+
+const batchSolveTargets = computed(() =>
+    activeUserImages.value.filter((it) => it.visible && (!it.mapped || it.needs_review))
+);
+const unmappedCount = computed(() => batchSolveTargets.value.length);
 
 const astapReady = computed(() => Boolean(plateSolverStatus.value?.astap?.available));
 const skyshotReady = computed(() => Boolean(plateSolverStatus.value?.skyshot?.available));
@@ -117,6 +135,13 @@ const handleSaveSolverSettings = async () => {
     if (res.ok) {
         solverForm.value.astrometry_api_key = '';
     }
+    fetchSkyshotIndexStatus();
+};
+
+const formatMB = (bytes) => `${Math.round((Number(bytes) || 0) / 1e6)} MB`;
+
+const handleDownloadSkyshotIndex = () => {
+    startSkyshotIndexDownload();
 };
 
 const handleClearAstrometryKey = async () => {
@@ -130,7 +155,7 @@ const SOLVER_NOT_READY = {
         'ASTAP Not Configured'
     ],
     skyshot: [
-        'Skyshot needs its executable and a downloaded index folder. Set both in Plate Solving Settings below.',
+        'Skyshot needs its executable and its index. Set the executable path and use "Download Skyshot Index" in Plate Solving Settings below.',
         'Skyshot Not Configured'
     ],
     astrometry_net: [
@@ -162,7 +187,7 @@ const handleBatchSolve = async (solverName) => {
         cancelBatchSolveFlag = true;
         return;
     }
-    const targets = userSkyImages.value.filter((it) => !it.mapped || it.needs_review);
+    const targets = batchSolveTargets.value.slice();
     if (targets.length === 0) return;
 
     if (!ensureSolverReady(solverName)) return;
@@ -368,6 +393,15 @@ const handleLocatePhoto = (item) => {
 
 const handleTogglePhotoVisible = (item) => {
     updateUserImageOverride(item, { visible: !item.visible });
+};
+
+const handleRemovePhoto = (item) => {
+    if (editingId.value === item.id) editingId.value = null;
+    updateUserImageOverride(item, { removed: true });
+};
+
+const handleRestorePhoto = (item) => {
+    updateUserImageOverride(item, { removed: false });
 };
 
 const onKeyDown = (e) => {
@@ -630,6 +664,74 @@ onUnmounted(releaseKeyLayer);
                                     />
                                 </div>
                             </div>
+                            <div v-if="skyshotIndexStatus" class="skyshot-index-row">
+                                <template v-if="skyshotIndexStatus.state === 'running'">
+                                    <div class="skyshot-index-text">
+                                        <strong>
+                                            {{ skyshotIndexStatus.phase === 'installing' ? 'Verifying & installing Skyshot index…' : 'Downloading Skyshot index…' }}
+                                        </strong>
+                                        <span v-if="skyshotIndexStatus.phase !== 'installing'" class="mini-lbl">
+                                            {{ formatMB(skyshotIndexStatus.bytes_done) }} / {{ formatMB(skyshotIndexStatus.bytes_total) }}
+                                            ({{ Math.floor(skyshotIndexStatus.percent) }}%)
+                                        </span>
+                                    </div>
+                                    <div
+                                        class="skyshot-progress"
+                                        role="progressbar"
+                                        aria-label="Skyshot index download progress"
+                                        :aria-valuenow="Math.floor(skyshotIndexStatus.percent)"
+                                        aria-valuemin="0"
+                                        aria-valuemax="100"
+                                    >
+                                        <div
+                                            class="skyshot-progress-fill"
+                                            :class="{ indeterminate: skyshotIndexStatus.phase === 'installing' }"
+                                            :style="{ width: `${skyshotIndexStatus.phase === 'installing' ? 100 : skyshotIndexStatus.percent}%` }"
+                                        ></div>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="uimg-btn compact danger"
+                                        @click="cancelSkyshotIndexDownload"
+                                    >
+                                        Cancel
+                                    </button>
+                                </template>
+                                <template v-else-if="skyshotIndexStatus.installed">
+                                    <span class="skyshot-index-text">
+                                        <strong>✓ Skyshot index installed</strong>
+                                        <span v-if="plateSolverStatus.skyshot?.index_path" class="mini-lbl">{{ plateSolverStatus.skyshot.index_path }}</span>
+                                    </span>
+                                </template>
+                                <template v-else>
+                                    <div class="skyshot-index-text">
+                                        <strong>Skyshot index (model)</strong>
+                                        <span v-if="skyshotIndexStatus.unavailable_reason" class="mini-lbl">
+                                            {{ skyshotIndexStatus.unavailable_reason }}
+                                        </span>
+                                        <span v-else class="mini-lbl">
+                                            Downloads the pinned "{{ skyshotIndexStatus.preset }}" index into
+                                            {{ skyshotIndexStatus.index_root }} and verifies its checksums.
+                                            Index data is for non-commercial use (see LICENSE-DATA.txt in the bundle).
+                                        </span>
+                                        <span
+                                            v-if="skyshotIndexStatus.state === 'error' || skyshotIndexStatus.state === 'cancelled'"
+                                            class="mini-lbl"
+                                            :class="{ 'error-note': skyshotIndexStatus.state === 'error' }"
+                                        >
+                                            {{ skyshotIndexStatus.message }}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="uimg-btn primary compact"
+                                        :disabled="!skyshotIndexStatus.can_download"
+                                        @click="handleDownloadSkyshotIndex"
+                                    >
+                                        ⬇ Download Skyshot Index<template v-if="skyshotIndexStatus.download_size_bytes"> ({{ formatMB(skyshotIndexStatus.download_size_bytes) }})</template>
+                                    </button>
+                                </template>
+                            </div>
                             <div class="solver-save-row">
                                 <span class="uimg-hint">
                                     <strong>Tip:</strong> ASTAP solves stacks/FITS in ~1–2s offline; Skyshot blind-solves offline in milliseconds with no hints (needs its ~840 MB index); Astrometry.net blind-solves heavily edited/cropped JPEGs; <strong>✥ Align</strong> lets you place any photo visually on the Sky Map.
@@ -659,8 +761,12 @@ onUnmounted(releaseKeyLayer);
                     <div class="uimg-list-section">
                         <div class="list-header-row">
                             <span class="list-title">
-                                Images in Folder ({{ mappedUserSkyImages.length }} mapped / {{ userSkyImages.length }} total)
+                                Images in Folder ({{ mappedUserSkyImages.length }} shown / {{ activeUserImages.length }} total)
                             </span>
+                            <label v-if="removedCount > 0" class="inline-check removed-toggle">
+                                <input type="checkbox" v-model="showRemovedImages" />
+                                <span>Show removed ({{ removedCount }})</span>
+                            </label>
                             <div v-if="unmappedCount > 0" class="batch-solve-bar">
                                 <button
                                     type="button"
@@ -694,13 +800,16 @@ onUnmounted(releaseKeyLayer);
                         <div v-if="userSkyImages.length === 0" class="empty-note">
                             No user photo folder loaded yet. Select a folder above to project your astrophotography onto the Sky Map.
                         </div>
+                        <div v-else-if="listedUserImages.length === 0" class="empty-note">
+                            All images in this folder are removed. Tick "Show removed" to restore them.
+                        </div>
 
                         <div v-else class="photo-rows">
                             <div
-                                v-for="img in userSkyImages"
+                                v-for="img in listedUserImages"
                                 :key="img.id"
                                 class="photo-card"
-                                :class="{ muted: !img.visible || !img.mapped }"
+                                :class="{ muted: !img.visible || !img.mapped || img.removed }"
                             >
                                 <div class="photo-main-row">
                                     <img
@@ -729,7 +838,18 @@ onUnmounted(releaseKeyLayer);
                                         </div>
                                     </div>
 
-                                    <div class="photo-actions">
+                                    <div v-if="img.removed" class="photo-actions">
+                                        <span class="meta-badge unmapped">Removed</span>
+                                        <button
+                                            type="button"
+                                            class="row-btn"
+                                            title="Put this image back in the list and on the Sky View"
+                                            @click="handleRestorePhoto(img)"
+                                        >
+                                            ↩ Restore
+                                        </button>
+                                    </div>
+                                    <div v-else class="photo-actions">
                                         <button
                                             type="button"
                                             class="row-btn align"
@@ -784,20 +904,29 @@ onUnmounted(releaseKeyLayer);
                                             ✎
                                         </button>
                                         <button
-                                            v-if="img.mapped"
                                             type="button"
                                             class="row-btn"
                                             :class="{ active: img.visible }"
-                                            :title="img.visible ? 'Hide from Sky View' : 'Show on Sky View'"
+                                            :title="img.visible ? 'Disable: hide from Sky View and skip in batch solving' : 'Enable: show on Sky View'"
+                                            :aria-label="img.visible ? 'Disable image' : 'Enable image'"
                                             @click="handleTogglePhotoVisible(img)"
                                         >
                                             {{ img.visible ? '👁' : '🚫' }}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="row-btn remove"
+                                            title="Remove from this list and the Sky View (the file stays on disk; restore via Show removed)"
+                                            aria-label="Remove image"
+                                            @click="handleRemovePhoto(img)"
+                                        >
+                                            🗑
                                         </button>
                                     </div>
                                 </div>
 
                                 <!-- Inline Alignment / Coordinate Override Editor -->
-                                <div v-if="editingId === img.id" class="photo-edit-drawer">
+                                <div v-if="editingId === img.id && !img.removed" class="photo-edit-drawer">
                                     <div class="edit-top-helpers">
                                         <div class="target-lookup-wrap">
                                             <input
@@ -1324,6 +1453,15 @@ onUnmounted(releaseKeyLayer);
     color: #7dd3fc;
 }
 
+.row-btn.remove:hover {
+    border-color: rgba(239, 68, 68, 0.6);
+    color: #fca5a5;
+}
+
+.removed-toggle {
+    margin-left: auto;
+}
+
 .row-btn.align {
     border-color: rgba(45, 212, 191, 0.45);
     color: #99f6e4;
@@ -1390,6 +1528,66 @@ onUnmounted(releaseKeyLayer);
     font-weight: 400;
     color: #5eead4;
     margin-left: 4px;
+}
+
+.skyshot-index-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 6px;
+    background: rgba(2, 6, 23, 0.35);
+}
+
+.skyshot-index-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1 1 240px;
+    min-width: 0;
+    font-size: 0.75rem;
+    color: #e2e8f0;
+    overflow-wrap: anywhere;
+}
+
+.skyshot-index-text .error-note {
+    color: #fca5a5;
+}
+
+.skyshot-progress {
+    flex: 1 1 160px;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.2);
+    overflow: hidden;
+}
+
+.skyshot-progress-fill {
+    height: 100%;
+    background: #2dd4bf;
+    transition: width 0.4s ease;
+}
+
+.skyshot-progress-fill.indeterminate {
+    animation: skyshot-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes skyshot-pulse {
+    50% {
+        opacity: 0.4;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .skyshot-progress-fill {
+        transition: none;
+    }
+    .skyshot-progress-fill.indeterminate {
+        animation: none;
+    }
 }
 
 .solver-save-row {

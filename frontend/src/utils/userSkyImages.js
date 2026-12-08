@@ -271,7 +271,7 @@ const applyPreparedImageList = (rawList) => {
 
     // Sort widest-area photos first so close-up high-detail photos naturally inlay on top
     const mapped = prepared
-        .filter((it) => it.mapped && it.visible && it.url)
+        .filter((it) => it.mapped && it.visible && !it.removed && it.url)
         .sort((a, b) => b.areaDegSq - a.areaDegSq);
 
     userSkyImages.value = prepared;
@@ -446,6 +446,7 @@ export const updateUserImageOverride = async (item, patch) => {
             }
         }
         if (patch.visible !== undefined) cur.visible = Boolean(patch.visible);
+        if (patch.removed !== undefined) cur.removed = Boolean(patch.removed);
         if (typeof patch.label === 'string' && patch.label.trim()) cur.label = patch.label.trim();
         all[key] = cur;
         writeBrowserOverrides(all);
@@ -1049,6 +1050,65 @@ export const fetchPlateSolverStatus = async () => {
     }
     return plateSolverStatus.value;
 };
+
+// --- SKYSHOT INDEX DOWNLOAD (runs Skyshot's own pinned fetch_data.py on the server) ---
+
+export const skyshotIndexStatus = ref(null);
+let skyshotIndexPollTimer = null;
+
+const scheduleSkyshotIndexPoll = () => {
+    if (skyshotIndexPollTimer) clearTimeout(skyshotIndexPollTimer);
+    skyshotIndexPollTimer = null;
+    if (skyshotIndexStatus.value?.state === 'running') {
+        skyshotIndexPollTimer = setTimeout(fetchSkyshotIndexStatus, 1500);
+    }
+};
+
+export const fetchSkyshotIndexStatus = async () => {
+    const wasRunning = skyshotIndexStatus.value?.state === 'running';
+    try {
+        const resp = await fetch('/api/user-images/skyshot-index');
+        if (resp.ok) {
+            skyshotIndexStatus.value = await resp.json();
+        }
+    } catch {
+        // Ignore background status probe errors
+    }
+    const st = skyshotIndexStatus.value;
+    if (wasRunning && st && st.state !== 'running') {
+        if (st.state === 'done') {
+            pushToast('Skyshot index installed. Skyshot is ready to plate-solve.', {
+                title: 'Skyshot Index',
+                type: 'info',
+                autoCloseMs: 5000
+            });
+        } else if (st.state === 'error') {
+            pushErrorToast(st.message || 'The Skyshot index download failed.', 'Skyshot Index Download Failed');
+        }
+        fetchPlateSolverStatus();
+    }
+    scheduleSkyshotIndexPoll();
+    return st;
+};
+
+const postSkyshotIndexAction = async (action) => {
+    try {
+        const resp = await fetch(`/api/user-images/skyshot-index/${action}`, { method: 'POST' });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            throw new Error(body.detail || `HTTP ${resp.status}`);
+        }
+        skyshotIndexStatus.value = body;
+        scheduleSkyshotIndexPoll();
+        return true;
+    } catch (err) {
+        pushErrorToast(err.message || 'Skyshot index request failed.', 'Skyshot Index Download');
+        return false;
+    }
+};
+
+export const startSkyshotIndexDownload = () => postSkyshotIndexAction('download');
+export const cancelSkyshotIndexDownload = () => postSkyshotIndexAction('cancel');
 
 export const savePlateSolverSettings = async (patch) => {
     try {

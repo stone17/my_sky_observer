@@ -19,6 +19,7 @@ from astropy.io import fits
 from PIL import Image
 
 from .config import SERVER_MODE, env_flag
+from .skyshot_index_download import DEFAULT_INDEX_ROOT
 from .user_images_service import (
     FITS_EXTS,
     FilenameCatalogExtractor,
@@ -598,20 +599,26 @@ class SkyshotCliSolver(PlateSolver):
             subdirs = []
         candidates.extend(os.path.join(d, "index") for d in subdirs)
         for cand in candidates:
-            if os.path.isfile(os.path.join(cand, "manifest.json")):
-                return cand
+            if not os.path.isfile(os.path.join(cand, "manifest.json")):
+                continue
+            # A bundle still being installed (or a failed install) carries .incomplete.
+            bundle = os.path.dirname(cand) if os.path.basename(cand) == "index" else cand
+            if os.path.exists(os.path.join(bundle, ".incomplete")):
+                continue
+            return cand
         return None
 
     @classmethod
     def resolve_index(cls, settings: Optional[dict] = None) -> Optional[str]:
         """Index from Plate Solving Settings, else MSO_SKYSHOT_INDEX (set by the operator,
-        e.g. in Docker, where server mode blocks changing the path through the API)."""
+        e.g. in Docker, where server mode blocks changing the path through the API), else
+        the folder the in-app downloader uses (<user data dir>/skyshot-index)."""
         ps_cfg = (settings or {}).get("plate_solver") or {}
         configured = str(ps_cfg.get("skyshot_index_path") or "").strip()
         if not configured:
             configured = os.environ.get("MSO_SKYSHOT_INDEX", "").strip()
         if not configured:
-            return None
+            return cls._find_index_dir(DEFAULT_INDEX_ROOT)
         return cls._find_index_dir(os.path.abspath(os.path.expanduser(configured)))
 
     def get_status(self, settings: Optional[dict] = None) -> dict:
@@ -634,8 +641,8 @@ class SkyshotCliSolver(PlateSolver):
         if not index:
             raise ValueError(
                 "Skyshot index was not found (no manifest.json in the configured folder). "
-                "Download it with tools/fetch_data.py --preset full and set its folder in "
-                "Plate Solving Settings (or MSO_SKYSHOT_INDEX)."
+                "Use \"Download Skyshot Index\" in Plate Solving Settings, or download it with "
+                "tools/fetch_data.py --preset full and set its folder there (or MSO_SKYSHOT_INDEX)."
             )
         return exe, index
 

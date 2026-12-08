@@ -611,6 +611,14 @@ def redact_settings_secrets(settings: dict) -> dict:
     return out
 
 
+def get_user_images_folder(settings: dict) -> str:
+    """The photo folder to scan: the saved setting, else MSO_USER_IMAGES_DIR. The env var
+    is how an operator points a server (e.g. Docker, where server mode blocks changing
+    the folder through the API) at a mounted photo directory."""
+    folder = str((settings or {}).get("user_images_folder") or "").strip()
+    return folder or os.environ.get("MSO_USER_IMAGES_DIR", "").strip()
+
+
 def enforce_server_mode_restrictions(current_settings: dict, data: dict) -> None:
     """In server mode, refuse changes to settings that run executables or point the
     server at arbitrary host folders."""

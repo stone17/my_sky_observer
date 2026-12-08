@@ -56,16 +56,19 @@ COPY --from=frontend-builder /app/frontend/dist frontend/dist
 #   /app/data         settings_user.yaml, favorites.yaml, ephemerides.json, user_sky_images.json
 #   /app/image_cache  downloaded survey images and atlas tiles
 #   /app/skyshot-index  Skyshot plate-solving index (optional, downloaded once)
+#   /app/user-images    your own sky photos (optional, bind-mount a host folder read-only)
 # MSO_SERVER_MODE locks down endpoints that run executables or browse the host filesystem,
-# so the Skyshot index location is set here by the operator rather than through the API.
+# so the Skyshot index and photo folder locations are set here by the operator rather
+# than through the API.
 ENV MSO_DATA_DIR=/app/data \
     MSO_CACHE_DIR=/app/image_cache \
     MSO_SKYSHOT_INDEX=/app/skyshot-index \
+    MSO_USER_IMAGES_DIR=/app/user-images \
     MSO_SERVER_MODE=1 \
     PYTHONUNBUFFERED=1
 
 RUN useradd --create-home --uid 10001 mso \
-    && mkdir -p /app/data /app/image_cache /app/skyshot-index \
+    && mkdir -p /app/data /app/image_cache /app/skyshot-index /app/user-images \
     && chown -R mso:mso /app/data /app/image_cache /app/skyshot-index
 # The entrypoint starts as root, repairs ownership of volumes created by older (root)
 # images, then drops to the mso user before starting the app.
