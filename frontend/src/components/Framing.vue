@@ -1,14 +1,12 @@
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import SkyContextMap from './SkyContextMap.vue';
-import ObservingDateConsole from './ObservingDateConsole.vue';
 import {
     computeSensorFov,
     computeDefaultImageFov,
     normalizeImageFov,
     MIN_IMAGE_FOV_DEG
 } from '../utils/fov.js';
-import { parseObserverLocation } from '../utils/observingTime.js';
 import { angularSeparationDeg, deprojectTan, projectTan } from '../utils/gnomonic.js';
 import {
     getObjectTypeLabel,
@@ -56,8 +54,6 @@ const emit = defineEmits([
     'update-framing-coords',
     'update-obs-time'
 ]);
-
-const hasObserverLocation = computed(() => Boolean(parseObserverLocation(props.settings)));
 
 // --- PHYSICAL SENSOR & DEFAULT IMAGE FOV CALCULATION (Single Source of Truth) ---
 const systemSensorFov = computed(() => {
@@ -1651,8 +1647,8 @@ onUnmounted(() => {
                         <span class="status-banner-sub">
                             {{
                                 skyTargetPinned
-                                    ? 'Pinned to target · Scrub time below to track across starfield'
-                                    : 'Live Sky Atlas starfield · Scrub time below to preview motion across sensor'
+                                    ? 'Pinned to target · Change the time in Sky Map to track across the starfield'
+                                    : 'Live Sky Atlas starfield · Change the time in Sky Map to preview motion across the sensor'
                             }}
                         </span>
                     </div>
@@ -1955,7 +1951,7 @@ onUnmounted(() => {
                 </div>
             </div>
 
-            <!-- Bottom Floating Observing Date Console + Canvas HUD Stack -->
+            <!-- Bottom Floating Photo Blend + Canvas HUD Stack -->
             <div v-show="!showSkyMap" class="framing-bottom-hud-stack">
                 <!-- Survey ↔ My Photo blend slider (only when a photo covers this frame) -->
                 <div
@@ -1995,18 +1991,6 @@ onUnmounted(() => {
                         {{ framePhotosLabel }}
                     </button>
                 </div>
-
-                <ObservingDateConsole
-                    v-if="hasObserverLocation"
-                    variant="framing"
-                    :is-live-time="isLiveObsTime"
-                    :live-now-ms="liveNowMs"
-                    :effective-time-ms="effectiveObsTimeMs"
-                    :object="object"
-                    :settings="settings"
-                    :night-times="nightTimes"
-                    @update-time="emit('update-obs-time', $event)"
-                />
 
                 <!-- Bottom Floating Canvas HUD Toolbar -->
                 <div class="canvas-hud" @wheel.stop>

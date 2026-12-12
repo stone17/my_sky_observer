@@ -5340,7 +5340,7 @@ watch(userImagesVersion, () => {
 onMounted(async () => {
     releaseImageCacheListener = onImageCacheChange(scheduleDraw);
     window.addEventListener('keydown', onShiftKeyDown);
-    releaseKeyLayer = pushKeyLayer(onKeyDown);
+    releaseKeyLayer = pushKeyLayer(onKeyDown, { allowListNav: true });
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', refreshCanvasRect, { passive: true });

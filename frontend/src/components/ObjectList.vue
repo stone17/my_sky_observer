@@ -19,7 +19,7 @@ import {
 } from '../utils/observingTime.js';
 import { computeDefaultImageFov, normalizeImageFov } from '../utils/fov.js';
 import { buildDsoFilterConfig, passesDsoFilters, valueAt } from '../utils/targetFilters.js';
-import { hasOpenKeyLayer } from '../utils/keyboardLayers.js';
+import { isListNavBlocked } from '../utils/keyboardLayers.js';
 import {
     skyAtlasReady,
     skyAtlasVersion,
@@ -946,8 +946,8 @@ const buildLunarPhaseThumbPath = (phaseFraction = 0.5, isWaxing = true) => {
 const handleKeydown = (e) => {
     const list = filteredAndSortedObjects.value;
     if (list.length === 0) return;
-    // A modal or the Sky Map owns the keyboard; do not move the selection behind it.
-    if (hasOpenKeyLayer()) return;
+    // A modal owns the keyboard; do not move the selection behind it (the Sky Map allows it).
+    if (isListNavBlocked()) return;
     const tag = e.target?.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
 

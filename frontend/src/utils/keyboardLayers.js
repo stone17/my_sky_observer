@@ -1,7 +1,9 @@
 // Keyboard focus layers for stacked overlays (Sky Map -> Ephemeris / Photos modals).
 //
 // Only the topmost layer receives keydown events, so Escape closes exactly one
-// overlay and list arrow-key navigation does not fire behind an open overlay.
+// overlay. Target-list arrow-key navigation is blocked behind an overlay unless the
+// topmost layer opts in with { allowListNav: true } (the Sky Map does: cycling
+// targets there re-centres the map on the next target).
 
 const layers = [];
 let nextLayerId = 1;
@@ -19,9 +21,9 @@ const ensureListener = () => {
 };
 
 /** Register an overlay. Returns a function that removes it again. */
-export const pushKeyLayer = (onKeyDown) => {
+export const pushKeyLayer = (onKeyDown, { allowListNav = false } = {}) => {
     ensureListener();
-    const layer = { id: nextLayerId++, onKeyDown };
+    const layer = { id: nextLayerId++, onKeyDown, allowListNav: Boolean(allowListNav) };
     layers.push(layer);
     return () => {
         const idx = layers.findIndex((l) => l.id === layer.id);
@@ -29,8 +31,11 @@ export const pushKeyLayer = (onKeyDown) => {
     };
 };
 
-/** True while any overlay (modal / sky map) owns the keyboard. */
-export const hasOpenKeyLayer = () => layers.length > 0;
+/** True when the topmost overlay should stop target-list arrow-key navigation. */
+export const isListNavBlocked = () => {
+    const top = layers[layers.length - 1];
+    return Boolean(top && !top.allowListNav);
+};
 
 /** Bind a layer to a boolean source (ref/getter) using Vue's watch. */
 export const useKeyLayerWhile = (watchFn, isOpenSource, onKeyDown) => {
