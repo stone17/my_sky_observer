@@ -22,6 +22,13 @@ import {
     skyAtlasVersion
 } from '../utils/skyAtlas.js';
 import { pendingSkyMapCenter, enterFrameModeToken, skyTargetPinned } from '../utils/skyViewOptions.js';
+import {
+    mappedUserSkyImages,
+    targetPhotoBlend,
+    ensureUserImagesLoaded,
+    openUserPhotosPage
+} from '../utils/userSkyImages.js';
+import { findPhotosInFrame, placementToCss } from '../utils/targetPhotoBlend.js';
 
 const props = defineProps([
     'object',
@@ -703,6 +710,34 @@ const onSolarBodyClick = (marker) => {
     if (marker?.solarRef && marker.name !== props.object?.name) {
         emit('select-object', marker.solarRef);
     }
+};
+
+// --- USER PHOTO BLEND (plate-solved photos cross-faded over the survey) ---
+const framePhotos = computed(() => {
+    if (!props.object) return [];
+    const { ra, dec } = getEffectiveObjectFrameCenter();
+    return findPhotosInFrame(mappedUserSkyImages.value, ra, dec, effectiveDisplayFov.value).map(
+        ({ photo, placement }) => ({
+            key: photo.id || photo.url,
+            url: photo.url,
+            title: photo.label || photo.filename || 'My photo',
+            style: placementToCss(placement)
+        })
+    );
+});
+
+const framePhotosLabel = computed(() => {
+    const list = framePhotos.value;
+    if (list.length === 1) return list[0].title;
+    return `${list.length} photos`;
+});
+
+const framePhotosTitle = computed(() => framePhotos.value.map((p) => p.title).join(', '));
+
+const targetPhotoBlendPct = computed(() => Math.round((Number(targetPhotoBlend.value) || 0) * 100));
+
+const toggleTargetPhotoBlend = () => {
+    targetPhotoBlend.value = targetPhotoBlend.value > 0 ? 0 : 1;
 };
 
 // --- SENSOR RECTANGLE STYLE ---
@@ -1400,6 +1435,7 @@ const sendToNina = async () => {
 
 onMounted(() => {
     ensureSkyAtlasLoaded();
+    ensureUserImagesLoaded();
     if (viewportRef.value) {
         resizeObserver = new ResizeObserver(entries => {
             for (let entry of entries) {
@@ -1697,6 +1733,23 @@ onUnmounted(() => {
                     <div v-if="!object.image_url && !hasAtlasPreview" class="sky-image placeholder-text">
                         <span>No Image Loaded</span>
                     </div>
+
+                    <!-- User's own plate-solved photos, cross-faded over the survey -->
+                    <div
+                        v-if="framePhotos.length > 0 && targetPhotoBlend > 0"
+                        class="target-photo-layer"
+                        :style="{ opacity: targetPhotoBlend }"
+                    >
+                        <img
+                            v-for="photo in framePhotos"
+                            :key="photo.key"
+                            :src="photo.url"
+                            :alt="photo.title"
+                            class="target-photo"
+                            :style="photo.style"
+                            draggable="false"
+                        />
+                    </div>
                 </div>
 
                 <!-- Live Solar System Body Overlays (True-Scale Sun/Moon Phase & Planet Reticles) -->
@@ -1904,6 +1957,45 @@ onUnmounted(() => {
 
             <!-- Bottom Floating Observing Date Console + Canvas HUD Stack -->
             <div v-show="!showSkyMap" class="framing-bottom-hud-stack">
+                <!-- Survey ↔ My Photo blend slider (only when a photo covers this frame) -->
+                <div
+                    v-if="framePhotos.length > 0"
+                    class="photo-blend-pill"
+                    :title="`Your photos in this view: ${framePhotosTitle}`"
+                    @wheel.stop
+                >
+                    <button
+                        type="button"
+                        class="photo-blend-toggle"
+                        :class="{ active: targetPhotoBlend > 0 }"
+                        :aria-pressed="targetPhotoBlend > 0"
+                        @click="toggleTargetPhotoBlend"
+                        :title="targetPhotoBlend > 0 ? 'Hide my photo (show survey only)' : 'Show my photo'"
+                    >
+                        📷
+                    </button>
+                    <span class="photo-blend-end">Survey</span>
+                    <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        v-model.number="targetPhotoBlend"
+                        class="photo-blend-slider"
+                        aria-label="Blend between sky survey and my photo"
+                    />
+                    <span class="photo-blend-end">My Photo</span>
+                    <span class="photo-blend-pct">{{ targetPhotoBlendPct }}%</span>
+                    <button
+                        type="button"
+                        class="photo-blend-name"
+                        @click="openUserPhotosPage"
+                        :title="`Open My Photos (${framePhotosTitle})`"
+                    >
+                        {{ framePhotosLabel }}
+                    </button>
+                </div>
+
                 <ObservingDateConsole
                     v-if="hasObserverLocation"
                     variant="framing"
@@ -2361,6 +2453,116 @@ onUnmounted(() => {
 .sky-hd-image {
     position: relative;
     z-index: 2;
+}
+
+/* User photo layer: one opacity for the whole group so overlapping photos fade together */
+.target-photo-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+}
+
+.target-photo {
+    position: absolute;
+    object-fit: fill;
+    transform-origin: 50% 50%;
+    user-select: none;
+    -webkit-user-drag: none;
+    /* Feather the photo edges so it melts into the survey instead of showing a hard seam */
+    -webkit-mask-image:
+        linear-gradient(to right, transparent, #000 4%, #000 96%, transparent),
+        linear-gradient(to bottom, transparent, #000 4%, #000 96%, transparent);
+    -webkit-mask-composite: source-in;
+    mask-image:
+        linear-gradient(to right, transparent, #000 4%, #000 96%, transparent),
+        linear-gradient(to bottom, transparent, #000 4%, #000 96%, transparent);
+    mask-composite: intersect;
+}
+
+/* Survey ↔ My Photo blend pill (bottom HUD stack) */
+.photo-blend-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px 4px 5px;
+    border-radius: 8px;
+    background: rgba(17, 24, 39, 0.88);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid rgba(45, 212, 191, 0.4);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+    color: #94a3b8;
+    font-size: 0.72rem;
+    max-width: 100%;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.photo-blend-pill:hover {
+    border-color: rgba(94, 234, 212, 0.75);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.6), 0 0 10px rgba(45, 212, 191, 0.2);
+}
+
+.photo-blend-toggle {
+    width: 26px;
+    height: 26px;
+    margin: 0;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: transparent;
+    font-size: 0.85rem;
+    line-height: 1;
+    cursor: pointer;
+    filter: grayscale(1);
+    opacity: 0.7;
+}
+
+.photo-blend-toggle.active {
+    background: rgba(45, 212, 191, 0.16);
+    border-color: rgba(45, 212, 191, 0.6);
+    filter: none;
+    opacity: 1;
+}
+
+.photo-blend-end {
+    white-space: nowrap;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.photo-blend-slider {
+    width: 140px;
+    margin: 0;
+    accent-color: #2dd4bf;
+    cursor: pointer;
+}
+
+.photo-blend-pct {
+    min-width: 3.2em;
+    text-align: right;
+    color: #5eead4;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.photo-blend-name {
+    max-width: 160px;
+    margin: 0;
+    padding: 2px 6px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #99f6e4;
+    font-size: 0.72rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+}
+
+.photo-blend-name:hover {
+    background: rgba(45, 212, 191, 0.14);
 }
 
 .sky-hd-image.has-atlas-underlay {
@@ -3171,6 +3373,15 @@ onUnmounted(() => {
 }
 
 @media (max-width: 768px) {
+    .photo-blend-end,
+    .photo-blend-name {
+        display: none;
+    }
+
+    .photo-blend-slider {
+        width: 110px;
+    }
+
     .framing-header {
         padding: 6px 10px !important;
         gap: 8px;

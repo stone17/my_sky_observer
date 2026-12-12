@@ -12,6 +12,7 @@ const STORAGE_KEYS = {
     userImagesOpacity: 'sky_observer_user_images_opacity_v1',
     userImagesBlendMode: 'sky_observer_user_images_blend_v1',
     showUserImageBorders: 'sky_observer_user_images_borders_v1',
+    targetPhotoBlend: 'sky_observer_target_photo_blend_v1',
     browserOverrides: 'sky_observer_user_images_browser_overrides_v1'
 };
 
@@ -55,6 +56,8 @@ export const showUserImages = ref(readBool(STORAGE_KEYS.showUserImages, true));
 export const userImagesOpacity = ref(readFloat(STORAGE_KEYS.userImagesOpacity, 0.9, 0.05, 1.0));
 export const userImagesBlendMode = ref(readBlendMode());
 export const showUserImageBorders = ref(readBool(STORAGE_KEYS.showUserImageBorders, true));
+// Target View cross-fade between the sky survey (0) and the user's own photo (1).
+export const targetPhotoBlend = ref(readFloat(STORAGE_KEYS.targetPhotoBlend, 1.0, 0.0, 1.0));
 
 // The photo manager is its own left-panel page ("photos" tab); LeftPanel listens for these events.
 export const USER_PHOTOS_TAB = 'photos';
@@ -167,6 +170,16 @@ watch(userImagesBlendMode, (mode) => {
         // Ignore
     }
     userImagesVersion.value++;
+});
+
+watch(targetPhotoBlend, (val) => {
+    const clamped = Math.max(0.0, Math.min(1.0, Number(val)));
+    if (!Number.isFinite(clamped)) return;
+    try {
+        window.localStorage?.setItem(STORAGE_KEYS.targetPhotoBlend, String(clamped));
+    } catch {
+        // Ignore
+    }
 });
 
 watch(showUserImageBorders, (val) => {
