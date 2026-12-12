@@ -19,6 +19,17 @@ Fast, dark-mode astrophotography target planner, FOV framing assistant, and inte
 - **N.I.N.A. Sync:** Push target coordinates and framing rotation directly to N.I.N.A. (native or via Docker).
 - **Offline Ready:** Bundled sky atlas plus persistent local cache for pre-downloaded cutouts, settings, and favorites.
 
+## Bring Your Own Astrophotos
+
+Overlay your own astrophotos on the Sky Map, at their true position, scale and rotation. They sit among the catalog targets, so you can see what you've already captured and what's still waiting nearby.
+
+![Your own photos overlaid on the Sky Map](docs/user_images.png)
+
+- **Add a folder:** Point the **📷 Photos** page (left rail) at a folder of JPEG, PNG, WebP, TIFF or FITS images.
+- **Automatic placement:** Photos that carry WCS / AVM / FITS metadata appear on the sky right away.
+- **Plate solve the rest:** Solve any photo with one click using Skyshot, ASTAP or Astrometry.net (see [Plate Solving Your Own Photos](#plate-solving-your-own-photos)), or align it by hand with **Align**.
+- **Toggle anytime:** Turn the overlay on or off with **My Photos** in the Sky Map toolbar. In Target View, your photos cross-fade over the survey cutout.
+
 ## Quick Start
 
 ### Windows Binary (Recommended)
