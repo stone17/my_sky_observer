@@ -2449,6 +2449,9 @@ onUnmounted(() => {
 
 .target-photo {
     position: absolute;
+    /* Pico's global img { max-width: 100% } would squash photos wider than the frame */
+    max-width: none;
+    max-height: none;
     object-fit: fill;
     transform-origin: 50% 50%;
     user-select: none;
